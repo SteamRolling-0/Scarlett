@@ -298,7 +298,7 @@ fn read_mouse_delta(capture: &mut MouseCapture) -> (f32, f32) {
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
-    let Some(camera) = state.take() else {
+    let Some(mut camera) = state.take() else {
         return;
     };
 
