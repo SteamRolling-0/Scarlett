@@ -20,9 +20,11 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 | Z / C | Decrease / increase FOV |
 | Left Shift | 3x movement speed |
 
+On ViceHook 0.29.2 the navigation-cluster Delete key also toggles freecam, because the host reports it the same way as keypad Delete.
+
 **Num Delete** means the decimal/delete key on the numeric keypad. It is recognized both with Num Lock on (VK_DECIMAL) and Num Lock off (the non-extended keypad Delete scan code).
 
-Mouse-look uses a dedicated Windows low-level mouse hook with a lightweight callback that only reads cached state and updates atomic deltas. Foreground-process, clip-rectangle and cursor-visibility checks run once per game tick. A cursor counts as captured when it is either pinned or hidden, matching ViceHook's own cursor-held detection; SCARLETT accepts host-injected movement events in either captured mode and measures them from the cached cursor position. With an ordinary visible/unpinned cursor, physical event positions are compared. SCARLETT does not move or recenter the cursor. Mouse sensitivity is 0.001 radians per pixel, with per-update movement capped to reject input spikes. Mouse move, click and wheel messages are withheld from the game while freecam owns input.
+Mouse-look uses a dedicated Windows low-level mouse hook. Because the hook withholds movement from the game, the cursor does not move, and each movement is measured from the current cursor position. Mouse sensitivity is 0.001 radians per pixel. The hook takes input only while the game window is focused, the cursor is over it and the script has ticked in the last 500 ms. Button releases are always passed through so a button held at activation cannot stick.
 
 While freecam is active, SCARLETT blocks ViceHook's keyboard, mouse-pointer and pad-navigation paths every frame. It disables the hashed GTA VI movement, attack, aim, reload, enter/exit and vehicle-control actions, calls the verified PLAYER::SET_PLAYER_CONTROL(false) native every frame, and retains PLAYER::DISABLE_PLAYER_FIRING as a second firing guard. The control-action list uses GTA VI control-name hashes rather than numeric indices. SCARLETT's own keyboard-handler state remains available for freecam movement and camera controls.
 
