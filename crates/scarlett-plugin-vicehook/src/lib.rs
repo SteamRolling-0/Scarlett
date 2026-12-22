@@ -59,7 +59,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 19";
+const BUILD: &str = "build 20";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -563,102 +563,119 @@ fn slider_ratio(value: f32, minimum: f32, maximum: f32) -> f32 {
 }
 
 fn draw_settings_menu(camera: &CameraState) {
-    // A slim, understated overlay: dark translucent surface, quiet dividers,
-    // one restrained accent, and a consistent label/value/slider grid.
-    const PANEL_X: f32 = 0.024;
-    const PANEL_Y: f32 = 0.030;
-    const PANEL_W: f32 = 0.342;
-    const PANEL_H: f32 = 0.346;
-    const ROW_X: f32 = 0.035;
-    const ROW_W: f32 = 0.320;
-    const TRACK_X: f32 = 0.045;
-    const TRACK_W: f32 = 0.295;
-    let row_y = [0.119, 0.187, 0.255];
+    // Kelvaroq-inspired telemetry HUD styling: compact typography, a deep
+    // translucent slate surface, fine dividers and restrained mint accents.
+    const PANEL_X: f32 = 0.012;
+    const PANEL_Y: f32 = 0.014;
+    const PANEL_W: f32 = 0.246;
+    const PANEL_H: f32 = 0.392;
+    const CONTENT_X: f32 = 0.022;
+    const CONTENT_W: f32 = 0.226;
+    const TRACK_X: f32 = 0.026;
+    const TRACK_W: f32 = 0.211;
+    let row_y = [0.105, 0.183, 0.261];
 
     unsafe {
-        // Main surface and fine outer/top edges.
-        sys::drawRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 0x0A1119EF);
-        sys::drawRect(PANEL_X, PANEL_Y, PANEL_W, 0.002, 0x79AFC8FF);
-        sys::drawRect(PANEL_X, PANEL_Y, 0.0015, PANEL_H, 0x263541C0);
-        sys::drawRect(PANEL_X + PANEL_W - 0.0015, PANEL_Y, 0.0015, PANEL_H, 0x263541C0);
+        // Quiet dark HUD panel and its signature mint top rule.
+        sys::drawRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 0x111C2BEF);
+        sys::drawRect(PANEL_X, PANEL_Y, 0.088, 0.003, 0x83DFA7FF);
+        sys::drawRect(PANEL_X, PANEL_Y, 0.0012, PANEL_H, 0x8295A522);
+        sys::drawRect(PANEL_X + PANEL_W - 0.0012, PANEL_Y, 0.0012, PANEL_H, 0x8295A522);
 
-        // Header divider.
-        sys::drawRect(ROW_X, 0.104, ROW_W, 0.001, 0x34424D99);
+        // Header separator and settings section divider.
+        sys::drawRect(CONTENT_X, 0.058, CONTENT_W, 0.001, 0x9AAABA38);
+        sys::drawRect(CONTENT_X, 0.091, CONTENT_W, 0.001, 0x9AAABA38);
 
         for (index, y) in row_y.iter().enumerate() {
             if camera.selected_setting == index {
-                sys::drawRect(ROW_X, *y - 0.003, ROW_W, 0.061, 0x17232DDC);
-                sys::drawRect(ROW_X, *y - 0.003, 0.002, 0.061, 0x83B8D1FF);
+                // Selected setting is indicated by a slim mint rule, not a card.
+                sys::drawRect(CONTENT_X, *y - 0.006, 0.0018, 0.064, 0x83DFA7FF);
+                sys::drawRect(CONTENT_X + 0.004, *y - 0.006, CONTENT_W - 0.004, 0.064, 0x263C3A55);
             }
             if index < 2 {
-                sys::drawRect(ROW_X + 0.009, *y + 0.062, ROW_W - 0.009, 0.001, 0x34424D70);
+                sys::drawRect(CONTENT_X + 0.004, *y + 0.068, CONTENT_W - 0.004, 0.001, 0x9AAABA2C);
             }
         }
 
-        // Footer divider.
-        sys::drawRect(ROW_X, 0.326, ROW_W, 0.001, 0x34424D99);
+        sys::drawRect(CONTENT_X, 0.343, CONTENT_W, 0.001, 0x9AAABA38);
     }
 
-    vicehook::draw_text("SCARLETT", 0.043, 0.047, 0.019, 0xF1F5F8FF);
-    vicehook::draw_text("CAMERA SETTINGS", 0.043, 0.076, 0.010, 0x91A2B0FF);
-    vicehook::draw_text("NUM ENTER  CLOSE", 0.254, 0.060, 0.0085, 0x8495A3FF);
+    // Brand line, mode badge and close hint mirror the reference overlay's
+    // compact identity strip without reusing Kelvaroq's logo or name.
+    unsafe {
+        sys::drawRect(0.022, 0.027, 0.009, 0.014, 0x83DFA7FF);
+        sys::drawRect(0.022, 0.027, 0.003, 0.014, 0xD6F5E3FF);
+        sys::drawRect(0.092, 0.026, 0.049, 0.017, 0x244B39D8);
+    }
+    vicehook::draw_text("SCARLETT", 0.036, 0.027, 0.012, 0xEAF0F4FF);
+    vicehook::draw_text("ADVANCED", 0.096, 0.030, 0.0075, 0x8FE0AEFF);
+    vicehook::draw_text("NUM ENTER", 0.195, 0.030, 0.0075, 0xA4B0BCFF);
+
+    vicehook::draw_text("CAMERA SETTINGS", 0.023, 0.069, 0.009, 0xA9B6C2FF);
+    vicehook::draw_text("LIVE PARAMETERS", 0.169, 0.069, 0.007, 0x718594FF);
 
     let rows = [
         (
             "LOOK SENSITIVITY",
-            format!("{:.1}x", camera.look_sensitivity),
+            format!("{:.2}x", camera.look_sensitivity),
             slider_ratio(camera.look_sensitivity, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY),
+            camera.look_sensitivity < MIN_LOOK_SENSITIVITY || camera.look_sensitivity > MAX_LOOK_SENSITIVITY,
         ),
         (
             "MOVEMENT SPEED",
             format!("{:.1} u/s", camera.move_speed),
             slider_ratio(camera.move_speed, MIN_MOVE_SPEED, MAX_MOVE_SPEED),
+            camera.move_speed < MIN_MOVE_SPEED || camera.move_speed > MAX_MOVE_SPEED,
         ),
         (
             "SHIFT BOOST",
-            format!("{:.1}x", camera.boost_multiplier),
+            format!("{:.2}x", camera.boost_multiplier),
             slider_ratio(camera.boost_multiplier, MIN_BOOST_MULTIPLIER, MAX_BOOST_MULTIPLIER),
+            camera.boost_multiplier < MIN_BOOST_MULTIPLIER || camera.boost_multiplier > MAX_BOOST_MULTIPLIER,
         ),
     ];
 
-    for (index, ((label, value, ratio), y)) in rows.iter().zip(row_y).enumerate() {
+    for (index, ((label, value, ratio, custom_range), y)) in rows.iter().zip(row_y).enumerate() {
         let label_color = if camera.selected_setting == index {
-            0xD6E0E8FF
+            0xDCE8E2FF
         } else {
-            0xA8B5C0FF
+            0xA4B1BDFF
         };
-        vicehook::draw_text(label, 0.045, y + 0.004, 0.0105, label_color);
-        vicehook::draw_text(value, 0.254, y + 0.002, 0.0135, 0xF0F4F7FF);
+        let value_color = if *custom_range { 0xE4BD72FF } else { 0xEDF3F6FF };
+
+        vicehook::draw_text(label, 0.027, y, 0.0085, label_color);
+        vicehook::draw_text(value, 0.193, y - 0.002, 0.0105, value_color);
 
         let ratio = *ratio;
-        let knob_x = (TRACK_X + TRACK_W * ratio - 0.002).clamp(TRACK_X, TRACK_X + TRACK_W - 0.004);
+        let knob_x = (TRACK_X + TRACK_W * ratio - 0.0015)
+            .clamp(TRACK_X, TRACK_X + TRACK_W - 0.003);
         unsafe {
-            sys::drawRect(TRACK_X, y + 0.035, TRACK_W, 0.004, 0x35424DFF);
+            sys::drawRect(TRACK_X, y + 0.036, TRACK_W, 0.0032, 0x52616DFF);
             if ratio > 0.0 {
-                sys::drawRect(TRACK_X, y + 0.035, TRACK_W * ratio, 0.004, 0x79AFC8FF);
+                sys::drawRect(TRACK_X, y + 0.036, TRACK_W * ratio, 0.0032, 0x80DDA6FF);
             }
-            sys::drawRect(knob_x, y + 0.031, 0.004, 0.012, 0xDCE8EEFF);
+            sys::drawRect(knob_x, y + 0.0325, 0.003, 0.010, 0xD5E9DCFF);
         }
     }
 
     if camera.editing_value {
         let typed = core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("");
         let entry = format!("VALUE  {typed}_   ENTER APPLY   ESC CANCEL");
-        vicehook::draw_text(&entry, 0.043, 0.337, 0.009, 0xE5EDF2FF);
+        vicehook::draw_text(&entry, 0.023, 0.354, 0.0075, 0xDDE8E0FF);
     } else {
         vicehook::draw_text(
-            "UP / DOWN  SELECT     LEFT / RIGHT  ADJUST",
-            0.043,
-            0.337,
-            0.0085,
-            0xA6B4BFFF,
+            "UP / DOWN  SELECT",
+            0.023,
+            0.355,
+            0.0075,
+            0xA5B2BDFF,
         );
         vicehook::draw_text(
-            "T  TYPE VALUE",
-            0.043,
-            0.354,
-            0.0085,
-            0x81919EFF,
+            "LEFT / RIGHT  ADJUST     T  TYPE VALUE",
+            0.023,
+            0.374,
+            0.007,
+            0x80919FFF,
         );
     }
 }
