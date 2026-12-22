@@ -2,7 +2,7 @@
 //! All native calls are made on ViceHook's game script fiber.
 
 use core::ffi::c_void;
-use scarlett_camera::{translate_local, MoveInput};
+use scarlett_camera::{smooth_toward, translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
 use std::sync::{atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering}, Mutex};
 use std::thread::{self, JoinHandle};
@@ -31,8 +31,14 @@ const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
 const ROT_ORDER_ZYX: i32 = 2;
 const BASE_SPEED: f32 = 14.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
-const LOOK_SPEED_DEGREES: f32 = 20.0;
-const MOUSE_LOOK_RADIANS_PER_PIXEL: f32 = 0.0010;
+const LOOK_SPEED_DEGREES: f32 = 10.0;
+const MOUSE_LOOK_RADIANS_PER_PIXEL: f32 = 0.0005;
+// Smoothing time constants in seconds: larger glides more, zero is instant.
+const LOOK_SMOOTHING: f32 = 0.08;
+const MOVE_SMOOTHING: f32 = 0.20;
+const FOV_SMOOTHING: f32 = 0.12;
+const MOUSE_LOG_INTERVAL_SECONDS: f32 = 2.0;
+const LLMHF_INJECTED: u32 = 1;
 // The mouse stays with the game again if the script stops ticking for this long.
 const MOUSE_TICK_TIMEOUT_MS: u64 = 500;
 const DPI_AWARENESS_PER_MONITOR_V2: isize = -4;
@@ -113,6 +119,11 @@ static MOUSE_HOOK_READY: AtomicBool = AtomicBool::new(false);
 static MOUSE_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static MOUSE_DELTA_X: AtomicI32 = AtomicI32::new(0);
 static MOUSE_DELTA_Y: AtomicI32 = AtomicI32::new(0);
+// Diagnostics, written to ViceHook.log while freecam is active.
+static MOUSE_MOVES: AtomicU32 = AtomicU32::new(0);
+static MOUSE_INJECTED_MOVES: AtomicU32 = AtomicU32::new(0);
+static MOUSE_TOTAL_X: AtomicI32 = AtomicI32::new(0);
+static MOUSE_TOTAL_Y: AtomicI32 = AtomicI32::new(0);
 // Set by every game tick while freecam is active; read by the hook callback.
 static MOUSE_LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_HOOK_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -122,8 +133,14 @@ static NUMPAD_DELETE_PRESSED: AtomicBool = AtomicBool::new(false);
 struct CameraState {
     handle: i32,
     player: Entity,
+    // `pose` is what is rendered; it glides toward the targets set by input.
     pose: CameraPose,
+    target_orientation: EulerAngles,
     fov_degrees: f32,
+    target_fov_degrees: f32,
+    movement: MoveInput,
+    speed: f32,
+    log_timer: f32,
     previous_position: Vec3,
 }
 
@@ -239,7 +256,16 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, w_param: usize, l_param: is
         if let Some(cursor) = cursor_over_game() {
             if message == WM_MOUSEMOVE {
                 let event = unsafe { &*(l_param as *const LowLevelMouseData) };
+                // Programs re-centre the cursor with injected moves. Counting one as
+                // input pushes the camera the same way over and over, so pass it on.
+                if event.flags & LLMHF_INJECTED != 0 {
+                    MOUSE_INJECTED_MOVES.fetch_add(1, Ordering::Relaxed);
+                    return unsafe { CallNextHookEx(core::ptr::null_mut(), code, w_param, l_param) };
+                }
                 let (dx, dy) = movement_from_cursor(event.point, cursor);
+                MOUSE_MOVES.fetch_add(1, Ordering::Relaxed);
+                MOUSE_TOTAL_X.fetch_add(dx, Ordering::Relaxed);
+                MOUSE_TOTAL_Y.fetch_add(dy, Ordering::Relaxed);
                 add_mouse_delta(dx, dy);
             }
             return 1; // this input belongs to the detached camera
@@ -319,6 +345,18 @@ fn apply_mouse_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: 
     }
     if pitch_delta.is_finite() {
         orientation.pitch -= pitch_delta;
+    }
+}
+
+fn log_mouse_stats() {
+    let moves = MOUSE_MOVES.swap(0, Ordering::Relaxed);
+    let injected = MOUSE_INJECTED_MOVES.swap(0, Ordering::Relaxed);
+    let x = MOUSE_TOTAL_X.swap(0, Ordering::Relaxed);
+    let y = MOUSE_TOTAL_Y.swap(0, Ordering::Relaxed);
+    if moves != 0 || injected != 0 {
+        vicehook::log(&format!(
+            "SCARLETT: mouse moves={moves} injected={injected} total_x={x} total_y={y}"
+        ));
     }
 }
 
@@ -408,7 +446,12 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         handle: camera,
         player,
         pose,
+        target_orientation: pose.orientation,
         fov_degrees,
+        target_fov_degrees: fov_degrees,
+        movement: MoveInput::default(),
+        speed: BASE_SPEED,
+        log_timer: 0.0,
         previous_position: world_position,
     });
 
@@ -493,51 +536,71 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
     let mouse_delta = read_mouse_delta();
 
-    let look_step = LOOK_SPEED_DEGREES.to_radians() * delta_seconds;
-    if vicehook::key_down(VK_UP) {
-        camera.pose.orientation.pitch += look_step;
-    }
-    if vicehook::key_down(VK_DOWN) {
-        camera.pose.orientation.pitch -= look_step;
-    }
-    if vicehook::key_down(VK_LEFT) {
-        camera.pose.orientation.yaw += look_step;
-    }
-    if vicehook::key_down(VK_RIGHT) {
-        camera.pose.orientation.yaw -= look_step;
+    camera.log_timer += delta_seconds;
+    if camera.log_timer >= MOUSE_LOG_INTERVAL_SECONDS {
+        camera.log_timer = 0.0;
+        log_mouse_stats();
     }
 
-    apply_mouse_look(&mut camera.pose.orientation, mouse_delta.0, mouse_delta.1);
+    // Input changes the targets; the rendered pose eases toward them below.
+    let target = &mut camera.target_orientation;
+    let look_step = LOOK_SPEED_DEGREES.to_radians() * delta_seconds;
+    if vicehook::key_down(VK_UP) {
+        target.pitch += look_step;
+    }
+    if vicehook::key_down(VK_DOWN) {
+        target.pitch -= look_step;
+    }
+    if vicehook::key_down(VK_LEFT) {
+        target.yaw += look_step;
+    }
+    if vicehook::key_down(VK_RIGHT) {
+        target.yaw -= look_step;
+    }
+
+    apply_mouse_look(target, mouse_delta.0, mouse_delta.1);
 
     let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds;
     if vicehook::key_down(VK_Q) {
-        camera.pose.orientation.roll -= roll_step;
+        target.roll -= roll_step;
     }
     if vicehook::key_down(VK_E) {
-        camera.pose.orientation.roll += roll_step;
+        target.roll += roll_step;
     }
 
+    // Yaw is deliberately not wrapped here: wrapping would make smoothing spin
+    // the long way round when crossing north.
     let max_pitch = 89.0f32.to_radians();
-    camera.pose.orientation.pitch = camera.pose.orientation.pitch.clamp(-max_pitch, max_pitch);
-    camera.pose.orientation.yaw = camera.pose.orientation.yaw.rem_euclid(std::f32::consts::TAU);
-    camera.pose.orientation.roll = camera.pose.orientation.roll.clamp(-1.48, 1.48);
+    target.pitch = target.pitch.clamp(-max_pitch, max_pitch);
+    target.roll = target.roll.clamp(-1.48, 1.48);
 
-    let input = MoveInput {
-        forward: key_axis(VK_W, VK_S),
-        right: key_axis(VK_D, VK_A),
-        up: key_axis(VK_SPACE, VK_CONTROL),
+    let target = *target;
+    let ease = |current, goal| smooth_toward(current, goal, LOOK_SMOOTHING, delta_seconds);
+    let orientation = &mut camera.pose.orientation;
+    orientation.yaw = ease(orientation.yaw, target.yaw);
+    orientation.pitch = ease(orientation.pitch, target.pitch);
+    orientation.roll = ease(orientation.roll, target.roll);
+
+    let boost = if vicehook::key_down(VK_SHIFT) { BOOST_MULTIPLIER } else { 1.0 };
+    let glide = |current, goal| smooth_toward(current, goal, MOVE_SMOOTHING, delta_seconds);
+    camera.movement = MoveInput {
+        forward: glide(camera.movement.forward, key_axis(VK_W, VK_S)),
+        right: glide(camera.movement.right, key_axis(VK_D, VK_A)),
+        up: glide(camera.movement.up, key_axis(VK_SPACE, VK_CONTROL)),
     };
-    let speed = BASE_SPEED
-        * if vicehook::key_down(VK_SHIFT) { BOOST_MULTIPLIER } else { 1.0 };
-    translate_local(&mut camera.pose, input, speed, delta_seconds);
+    camera.speed = glide(camera.speed, BASE_SPEED * boost);
+    translate_local(&mut camera.pose, camera.movement, camera.speed, delta_seconds);
 
     let fov_step = FOV_SPEED_DEGREES * delta_seconds;
     if vicehook::key_down(VK_Z) {
-        camera.fov_degrees = (camera.fov_degrees - fov_step).clamp(15.0, 115.0);
+        camera.target_fov_degrees = (camera.target_fov_degrees - fov_step).clamp(15.0, 115.0);
     }
     if vicehook::key_down(VK_C) {
-        camera.fov_degrees = (camera.fov_degrees + fov_step).clamp(15.0, 115.0);
+        camera.target_fov_degrees = (camera.target_fov_degrees + fov_step).clamp(15.0, 115.0);
     }
+    camera.fov_degrees = smooth_toward(
+        camera.fov_degrees, camera.target_fov_degrees, FOV_SMOOTHING, delta_seconds,
+    );
     camera.pose.vertical_fov_radians = camera.fov_degrees.to_radians();
 
     let position = camera.pose.position;
@@ -634,14 +697,14 @@ mod tests {
     #[test]
     fn mouse_pixels_convert_to_camera_radians() {
         let d = mouse_pixels_to_radians(10, 5);
-        assert!((d.0 - 0.01).abs() < 1e-6);
-        assert!((d.1 - 0.005).abs() < 1e-6);
+        assert!((d.0 - 0.005).abs() < 1e-6);
+        assert!((d.1 - 0.0025).abs() < 1e-6);
     }
     #[test]
     fn fast_mouse_movement_is_not_truncated() {
         let d = mouse_pixels_to_radians(500, -500);
-        assert!((d.0 - 0.5).abs() < 1e-6);
-        assert!((d.1 + 0.5).abs() < 1e-6);
+        assert!((d.0 - 0.25).abs() < 1e-6);
+        assert!((d.1 + 0.25).abs() < 1e-6);
     }
     #[test]
     fn steady_mouse_movement_keeps_reporting_while_the_cursor_is_still() {

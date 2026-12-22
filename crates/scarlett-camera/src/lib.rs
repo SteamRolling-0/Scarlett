@@ -45,6 +45,16 @@ pub fn translate_local(pose: &mut CameraPose, input: MoveInput, speed: f32, delt
     pose.position.z += dz * distance;
 }
 
+/// Move `current` toward `target` with exponential smoothing that behaves the same
+/// at any frame rate. `time_constant` is the seconds needed to close about 63% of
+/// the gap; zero disables smoothing.
+pub fn smooth_toward(current: f32, target: f32, time_constant: f32, delta_seconds: f32) -> f32 {
+    if time_constant <= 0.0 {
+        return target;
+    }
+    current + (target - current) * (1.0 - (-delta_seconds.max(0.0) / time_constant).exp())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +83,14 @@ mod tests {
         );
         assert!((pose.position.x - 2.0).abs() < 1e-5);
         assert!(pose.position.y.abs() < 1e-5);
+    }
+
+    #[test]
+    fn smoothing_is_independent_of_frame_rate() {
+        let one_step = smooth_toward(0.0, 1.0, 0.1, 0.1);
+        let two_steps = smooth_toward(smooth_toward(0.0, 1.0, 0.1, 0.05), 1.0, 0.1, 0.05);
+        assert!((one_step - two_steps).abs() < 1e-5);
+        assert!(one_step > 0.6 && one_step < 0.65);
     }
 
     #[test]

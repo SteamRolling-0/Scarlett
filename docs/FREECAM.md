@@ -24,13 +24,13 @@ On ViceHook 0.29.2 the navigation-cluster Delete key also toggles freecam, becau
 
 **Num Delete** means the decimal/delete key on the numeric keypad. It is recognized both with Num Lock on (VK_DECIMAL) and Num Lock off (the non-extended keypad Delete scan code).
 
-Mouse-look uses a dedicated Windows low-level mouse hook. Because the hook withholds movement from the game, the cursor does not move, and each movement is measured from the current cursor position. Mouse sensitivity is 0.001 radians per pixel. The hook takes input only while the game window is focused, the cursor is over it and the script has ticked in the last 500 ms. Button releases are always passed through so a button held at activation cannot stick.
+Mouse-look uses a dedicated Windows low-level mouse hook. Because the hook withholds movement from the game, the cursor does not move, and each movement is measured from the current cursor position. Mouse sensitivity is 0.0005 radians per pixel. Injected (program-generated) moves are passed through and ignored. Every two seconds of mouse activity, move counts and totals are written to ViceHook.log. The hook takes input only while the game window is focused, the cursor is over it and the script has ticked in the last 500 ms. Button releases are always passed through so a button held at activation cannot stick.
 
 While freecam is active, SCARLETT blocks ViceHook's keyboard, mouse-pointer and pad-navigation paths every frame. It disables the hashed GTA VI movement, attack, aim, reload, enter/exit and vehicle-control actions, calls the verified PLAYER::SET_PLAYER_CONTROL(false) native every frame, and retains PLAYER::DISABLE_PLAYER_FIRING as a second firing guard. The control-action list uses GTA VI control-name hashes rather than numeric indices. SCARLETT's own keyboard-handler state remains available for freecam movement and camera controls.
 
 The game's global HUD-enable flag and minimap visibility override are disabled when freecam starts and restored when it exits. These are the verified GTA VI 1.0.2.1 natives HUD::_SET_HUD_ENABLED (0xE51744387071BD00) and MAP::_SET_SHOW_MINIMAP_OVERRIDE (0xA1EA197B49682366).
 
-Arrow-key look is intentionally slower at 20 degrees per second. Hold an arrow key for a gradual adjustment; use the mouse for normal camera aiming.
+Arrow-key look is intentionally slower at 10 degrees per second. Look, movement and FOV changes are smoothed, so the camera eases in and out. Hold an arrow key for a gradual adjustment; use the mouse for normal camera aiming.
 
 Base movement speed is 14 game-world units per second. The current movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
 
