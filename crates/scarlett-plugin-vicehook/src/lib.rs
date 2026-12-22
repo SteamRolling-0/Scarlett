@@ -492,6 +492,13 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
 
 fn update_settings_menu(camera: &mut CameraState) {
     if camera.editing_value {
+        // Navigation keys are ignored in text-entry mode; consume their press
+        // edges so they cannot move selection after the editor closes.
+        let _ = vicehook::key_pressed(VK_UP);
+        let _ = vicehook::key_pressed(VK_DOWN);
+        let _ = vicehook::key_pressed(VK_LEFT);
+        let _ = vicehook::key_pressed(VK_RIGHT);
+        let _ = vicehook::key_pressed(VK_T);
         if vicehook::key_pressed(VK_ESCAPE) {
             camera.editing_value = false;
             camera.edit_len = 0;
