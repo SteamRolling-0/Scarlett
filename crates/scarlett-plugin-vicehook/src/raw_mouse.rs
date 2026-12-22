@@ -6,7 +6,7 @@
 //! without taking ownership of the process-wide mouse registration.
 
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, Ordering};
 
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_INPUT: u32 = 0x00FF;
@@ -17,6 +17,8 @@ const GWLP_WNDPROC: i32 = -4;
 const GA_ROOT: u32 = 2;
 const USAGE_PAGE_GENERIC: u16 = 1;
 const USAGE_MOUSE: u16 = 2;
+const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -56,9 +58,15 @@ struct RawInput {
 
 type WindowProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
 
-#[link(name = "user32")]
+#[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcessId() -> u32;
+    fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut *mut c_void) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn IsWindow(window: *mut c_void) -> i32;
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
     fn GetAncestor(window: *mut c_void, flags: u32) -> *mut c_void;
@@ -82,35 +90,17 @@ static LAST_LEGACY_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 
 static DELTA_X: AtomicI32 = AtomicI32::new(0);
 static DELTA_Y: AtomicI32 = AtomicI32::new(0);
-static RAW_MESSAGES: AtomicU32 = AtomicU32::new(0);
-static RAW_ACCEPTED: AtomicU32 = AtomicU32::new(0);
-static RAW_READ_ERRORS: AtomicU32 = AtomicU32::new(0);
-static RAW_NON_MOUSE: AtomicU32 = AtomicU32::new(0);
-static RAW_ABSOLUTE: AtomicU32 = AtomicU32::new(0);
-static LEGACY_MOVES: AtomicU32 = AtomicU32::new(0);
 
 pub fn take() -> (i32, i32) {
     (DELTA_X.swap(0, Ordering::Relaxed), DELTA_Y.swap(0, Ordering::Relaxed))
 }
 
-pub fn take_diagnostics() -> (u32, u32, u32, u32, u32, u32) {
-    (
-        RAW_MESSAGES.swap(0, Ordering::Relaxed),
-        RAW_ACCEPTED.swap(0, Ordering::Relaxed),
-        RAW_READ_ERRORS.swap(0, Ordering::Relaxed),
-        RAW_NON_MOUSE.swap(0, Ordering::Relaxed),
-        RAW_ABSOLUTE.swap(0, Ordering::Relaxed),
-        LEGACY_MOVES.swap(0, Ordering::Relaxed),
-    )
-}
-
-pub fn is_game_foreground() -> bool {
-    GAME_FOREGROUND.load(Ordering::Acquire)
-}
-
 /// Attach to the HWND that the game itself registered for mouse Raw Input.
 pub fn start() -> bool {
-    if RAW_READY.load(Ordering::Acquire) {
+    // Still hooked from before (see `stop`): never hook the same window twice.
+    let hooked = INPUT_WINDOW.load(Ordering::Acquire);
+    if !hooked.is_null() && unsafe { IsWindow(hooked) } != 0 {
+        RAW_READY.store(true, Ordering::Release);
         return true;
     }
 
@@ -203,26 +193,35 @@ pub fn start() -> bool {
     }
 }
 
+/// Stops capturing and unhooks. The saved window procedure is never cleared,
+/// because messages may still be passing through ours.
 pub fn stop() {
     CAPTURE_ACTIVE.store(false, Ordering::Release);
     GAME_FOREGROUND.store(false, Ordering::Release);
-
-    unsafe {
-        let input_window = INPUT_WINDOW.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        GAME_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
-        let previous = PREVIOUS_WNDPROC.swap(0, Ordering::AcqRel);
-        if !input_window.is_null() && previous != 0 {
-            let current = GetWindowLongPtrW(input_window, GWLP_WNDPROC);
-            let ours = raw_window_proc as *const () as isize;
-            // Do not overwrite a different plugin's later subclass.
-            if current == ours {
-                SetWindowLongPtrW(input_window, GWLP_WNDPROC, previous);
-            }
-        }
-    }
-
     RAW_READY.store(false, Ordering::Release);
     take();
+
+    let input_window = INPUT_WINDOW.load(Ordering::Acquire);
+    if input_window.is_null() {
+        return;
+    }
+    let ours = raw_window_proc as *const () as isize;
+    unsafe {
+        if IsWindow(input_window) != 0 && GetWindowLongPtrW(input_window, GWLP_WNDPROC) != ours {
+            // Someone hooked the window after us and still calls our procedure.
+            // Stay in the chain, and keep this DLL loaded so that call stays valid.
+            let mut module = core::ptr::null_mut();
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                ours as *const c_void,
+                &mut module,
+            );
+            return;
+        }
+        SetWindowLongPtrW(input_window, GWLP_WNDPROC, PREVIOUS_WNDPROC.load(Ordering::Acquire));
+    }
+    INPUT_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
+    GAME_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
 }
 
 pub fn set_capture_active(active: bool) {
@@ -263,8 +262,6 @@ fn add_delta(dx: i32, dy: i32) {
 }
 
 unsafe fn read_raw_input(handle: *mut c_void) {
-    RAW_MESSAGES.fetch_add(1, Ordering::Relaxed);
-
     if !CAPTURE_ACTIVE.load(Ordering::Acquire)
         || !GAME_FOREGROUND.load(Ordering::Acquire)
     {
@@ -282,20 +279,16 @@ unsafe fn read_raw_input(handle: *mut c_void) {
     );
 
     if copied == u32::MAX || copied < core::mem::size_of::<RawInputHeader>() as u32 {
-        RAW_READ_ERRORS.fetch_add(1, Ordering::Relaxed);
         return;
     }
     if input.header.kind != RIM_TYPEMOUSE {
-        RAW_NON_MOUSE.fetch_add(1, Ordering::Relaxed);
         return;
     }
     if input.mouse.flags & MOUSE_MOVE_ABSOLUTE != 0 {
-        RAW_ABSOLUTE.fetch_add(1, Ordering::Relaxed);
         return;
     }
 
     add_delta(input.mouse.last_x, input.mouse.last_y);
-    RAW_ACCEPTED.fetch_add(1, Ordering::Relaxed);
 }
 
 unsafe extern "system" fn raw_window_proc(
@@ -319,7 +312,6 @@ unsafe extern "system" fn raw_window_proc(
         if previous_x != i32::MIN && previous_y != i32::MIN {
             add_delta(x - previous_x, y - previous_y);
         }
-        LEGACY_MOVES.fetch_add(1, Ordering::Relaxed);
     }
 
     let previous = PREVIOUS_WNDPROC.load(Ordering::Acquire);

@@ -25,13 +25,13 @@ On ViceHook 0.29.2 the navigation-cluster Delete key also toggles freecam, becau
 
 **Num Delete** means the decimal/delete key on the numeric keypad. It is recognized both with Num Lock on (VK_DECIMAL) and Num Lock off (the non-extended keypad Delete scan code).
 
-Mouse-look reads the game's own Windows Raw Input messages by subclassing the existing `sgaWindowClass` window procedure. It does not replace the process-wide Raw Input registration or swallow the game's input messages: SCARLETT reads the relative mouse deltas and then forwards each message to the original game window procedure. This avoids relying on a low-level mouse hook, which produced no callbacks in the tested VODKA session. Mouse sensitivity is 0.0024 radians per count. The game's INPUT_LOOK_LR and INPUT_LOOK_UD controls remain available as a right-stick fallback. Input and camera read-back diagnostics, including `raw_messages`, `accepted` and `read_errors`, are written to ViceHook.log every two seconds. Mouse-look eases toward its target using a 0.14-second smoothing constant. Live-game behavior still needs confirmation with this new capture path.
+Mouse-look reads the game's own Windows Raw Input messages by subclassing the existing `sgaWindowClass` window procedure. It does not replace the process-wide Raw Input registration or swallow the game's input messages: SCARLETT reads the relative mouse deltas and then forwards each message to the original game window procedure. This avoids relying on a low-level mouse hook, which produced no callbacks in the tested VODKA session. Mouse sensitivity is 0.0024 radians per count. The game's INPUT_LOOK_LR and INPUT_LOOK_UD controls remain available as a right-stick fallback. If another plugin hooks the same window after SCARLETT, SCARLETT stays in the chain and keeps its DLL loaded; restart the game to reload it. Mouse-look eases toward its target using a 0.14-second smoothing constant. Live-game behavior still needs confirmation with this new capture path.
 
 While freecam is active, SCARLETT blocks ViceHook's keyboard, mouse-click and pad-navigation paths every frame. It disables the hashed GTA VI movement, attack, aim, reload, enter/exit and vehicle-control actions, calls the verified PLAYER::SET_PLAYER_CONTROL(false) native every frame, and retains PLAYER::DISABLE_PLAYER_FIRING as a second firing guard. The control-action list uses GTA VI control-name hashes rather than numeric indices. SCARLETT's own keyboard-handler state remains available for freecam movement and camera controls.
 
 The game's global HUD-enable flag and minimap visibility override are disabled when freecam starts and restored when it exits. These are the verified GTA VI 1.0.2.1 natives HUD::_SET_HUD_ENABLED (0xE51744387071BD00) and MAP::_SET_SHOW_MINIMAP_OVERRIDE (0xA1EA197B49682366).
 
-Arrow-key look is 12 degrees per second, slightly faster than the previous build. Q/E roll is 24 degrees per second. Look, movement and FOV changes are smoothed, so the camera eases in and out. Mouse-look uses the same eased orientation path for steadier motion. Hold an arrow key for a gradual adjustment; use the mouse for normal camera aiming.
+Arrow-key look is 12 degrees per second, Q/E roll is 24 degrees per second. Look, movement and FOV changes are smoothed, so the camera eases in and out. Mouse-look uses the same eased orientation path for steadier motion. Hold an arrow key for a gradual adjustment; use the mouse for normal camera aiming.
 
 Base movement speed is 14 game-world units per second. W/S follow camera pitch: looking down and pressing W moves the camera down, while looking up and pressing W moves it up. A/D strafing stays horizontal; Space/Ctrl remain world-vertical controls. The movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
 
@@ -68,7 +68,8 @@ If the screen remains black, the camera is not restored, gameplay input leaks th
 - VISE, modsdk and other runtime adapters are not implemented.
 - Vehicle freecam is deliberately not enabled in this first test.
 - The current implementation takes ownership of streaming focus while active and clears it on exit; it does not yet snapshot another plugin's previous focus target.
-- Look input depends on the game's look controls staying readable while player control is disabled.
+- Right-stick look depends on the game's look controls staying readable while player control is disabled.
+- The camera moves once per script tick, which can be slower than the frame rate and show as judder.
 - HUD and minimap visibility use the verified global HUD-enable and minimap-override natives and are restored on exit.
 - Player control is disabled every frame, backed by hashed control-action suppression and a separate firing guard. The final guarantee still requires live in-game validation on the exact VODKA/ViceHook combination.
 - The desktop studio, screenshot management, bookmarks, camera paths, time and weather controls are not implemented.

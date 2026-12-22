@@ -33,18 +33,17 @@ const ROT_ORDER_YXZ: i32 = 2;
 const BASE_SPEED: f32 = 14.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
 const LOOK_SPEED_DEGREES: f32 = 12.0;
-// Rotation per unit of the game's look input. Lower is less sensitive.
+// Rotation per unit of the game's look input, per 1/60 s of stick deflection.
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 13";
+const BUILD: &str = "build 14";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
 const LOOK_SMOOTHING: f32 = 0.14;
 const MOVE_SMOOTHING: f32 = 0.30;
 const FOV_SMOOTHING: f32 = 0.12;
-const LOOK_LOG_INTERVAL_SECONDS: f32 = 2.0;
 const VH_BLOCK_KEYBOARD: u32 = 1;
 const VH_BLOCK_PAD_NAV: u32 = 2;
 const VH_BLOCK_MOUSE: u32 = 4;
@@ -61,6 +60,19 @@ const GAMEPLAY_CONTROL_NAMES: [&str; 26] = [
     "INPUT_VEH_MOVE_LR", "INPUT_VEH_MOVE_UD", "INPUT_VEH_HANDBRAKE", "INPUT_VEH_HORN",
     "INPUT_VEH_ATTACK", "INPUT_VEH_AIM",
 ];
+const GAMEPLAY_CONTROL_HASHES: [u32; 26] = {
+    let mut hashes = [0; 26];
+    let mut index = 0;
+    while index < hashes.len() {
+        hashes[index] = joaat(GAMEPLAY_CONTROL_NAMES[index]);
+        index += 1;
+    }
+    hashes
+};
+const INPUT_LOOK_LR: u32 = joaat("INPUT_LOOK_LR");
+const INPUT_LOOK_UD: u32 = joaat("INPUT_LOOK_UD");
+// Longest frame the camera will catch up on after a stall.
+const MAX_FRAME_SECONDS: f32 = 0.1;
 const ROLL_SPEED_DEGREES: f32 = 24.0;
 const FOV_SPEED_DEGREES: f32 = 35.0;
 
@@ -78,11 +90,6 @@ struct CameraState {
     target_fov_degrees: f32,
     movement: MoveInput,
     speed: f32,
-    log_timer: f32,
-    // Summed input since the last log line.
-    look_total: (f32, f32),
-    mouse_total: (i32, i32),
-    mouse_applied_degrees: (f32, f32),
     previous_position: Vec3,
 }
 
@@ -100,12 +107,15 @@ fn world_vector(vector: Vector3) -> Vec3 {
     Vec3 { x: vector.x, y: vector.y, z: vector.z }
 }
 
-fn joaat(value: &str) -> u32 {
+const fn joaat(value: &str) -> u32 {
+    let bytes = value.as_bytes();
     let mut hash = 0u32;
-    for byte in value.bytes() {
-        hash = hash.wrapping_add(byte.to_ascii_lowercase() as u32);
+    let mut index = 0;
+    while index < bytes.len() {
+        hash = hash.wrapping_add(bytes[index].to_ascii_lowercase() as u32);
         hash = hash.wrapping_add(hash << 10);
         hash ^= hash >> 6;
+        index += 1;
     }
     hash = hash.wrapping_add(hash << 3);
     hash ^= hash >> 11;
@@ -154,10 +164,16 @@ fn look_input_to_radians(x: f32, y: f32) -> (f32, f32) {
     (scale(x), scale(y))
 }
 
+fn stick_to_radians((x, y): (f32, f32), delta_seconds: f32) -> (f32, f32) {
+    let (yaw, pitch) = look_input_to_radians(x, y);
+    let frames = delta_seconds * 60.0;
+    (yaw * frames, pitch * frames)
+}
+
 fn read_look_input() -> (f32, f32) {
     (
-        PAD::GET_CONTROL_UNBOUND_NORMAL(0, joaat("INPUT_LOOK_LR")),
-        PAD::GET_CONTROL_UNBOUND_NORMAL(0, joaat("INPUT_LOOK_UD")),
+        PAD::GET_CONTROL_UNBOUND_NORMAL(0, INPUT_LOOK_LR),
+        PAD::GET_CONTROL_UNBOUND_NORMAL(0, INPUT_LOOK_UD),
     )
 }
 
@@ -181,6 +197,14 @@ fn apply_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: f32) {
     if pitch_delta.is_finite() {
         orientation.pitch -= pitch_delta;
     }
+}
+
+/// Removes whole turns from both yaws together, so smoothing never sees a jump
+/// and f32 precision does not degrade after spinning many times.
+fn wrap_yaw(current: &mut f32, target: &mut f32) {
+    let turns = (*current / core::f32::consts::TAU).trunc() * core::f32::consts::TAU;
+    *current -= turns;
+    *target -= turns;
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
@@ -269,10 +293,6 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         target_fov_degrees: fov_degrees,
         movement: MoveInput::default(),
         speed: BASE_SPEED,
-        log_timer: 0.0,
-        look_total: (0.0, 0.0),
-        mouse_total: (0, 0),
-        mouse_applied_degrees: (0.0, 0.0),
         previous_position: world_position,
     });
 
@@ -292,8 +312,8 @@ fn block_game_controls() {
     unsafe { sys::blockGameInput(VH_BLOCK_FREECAM | VH_BLOCK_MOUSE) };
 
     // GTA VI DISABLE_CONTROL_ACTION expects hashed control names, not indices.
-    for name in GAMEPLAY_CONTROL_NAMES {
-        PAD::DISABLE_CONTROL_ACTION(0, joaat(name), true);
+    for hash in GAMEPLAY_CONTROL_HASHES {
+        PAD::DISABLE_CONTROL_ACTION(0, hash, true);
     }
 
     set_player_control_enabled(false);
@@ -354,23 +374,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     };
 
-    let (look_x, look_y) = read_look_input();
-
-    camera.log_timer += delta_seconds;
-    camera.look_total.0 += look_x;
-    camera.look_total.1 += look_y;
     let (mouse_x, mouse_y) = raw_mouse::take();
-    camera.mouse_total.0 += mouse_x;
-    camera.mouse_total.1 += mouse_y;
-    let mut input_report = None;
-    if camera.log_timer >= LOOK_LOG_INTERVAL_SECONDS {
-        let (x, y) = std::mem::take(&mut camera.look_total);
-        camera.log_timer = 0.0;
-        let (mx, my) = std::mem::take(&mut camera.mouse_total);
-        let applied = std::mem::replace(&mut camera.mouse_applied_degrees, (0.0, 0.0));
-        let raw = raw_mouse::take_diagnostics();
-        input_report = Some((mx, my, x, y, applied, raw));
-    }
 
     // Input changes the targets; the rendered pose eases toward them below.
     let target = &mut camera.target_orientation;
@@ -388,18 +392,13 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         target.yaw -= look_step;
     }
 
-    // The mouse comes from Raw Input; the game's look input covers a right stick.
-    let mouse_moved = mouse_x != 0 || mouse_y != 0;
-    let (yaw_delta, pitch_delta) = if mouse_moved {
+    // The mouse is already a distance moved; a stick is a rate, so scale it by time.
+    let (yaw_delta, pitch_delta) = if mouse_x != 0 || mouse_y != 0 {
         mouse_counts_to_radians(mouse_x, mouse_y)
     } else {
-        look_input_to_radians(look_x, look_y)
+        stick_to_radians(read_look_input(), delta_seconds)
     };
     apply_look(target, yaw_delta, pitch_delta);
-    if mouse_moved {
-        camera.mouse_applied_degrees.0 += yaw_delta.to_degrees();
-        camera.mouse_applied_degrees.1 += pitch_delta.to_degrees();
-    }
 
     let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds;
     if vicehook::key_down(VK_Q) {
@@ -428,6 +427,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     orientation.yaw = ease(orientation.yaw, target.yaw);
     orientation.pitch = ease(orientation.pitch, target.pitch);
     orientation.roll = ease(orientation.roll, target.roll);
+    wrap_yaw(&mut orientation.yaw, &mut camera.target_orientation.yaw);
 
     let boost = if vicehook::key_down(VK_SHIFT) { BOOST_MULTIPLIER } else { 1.0 };
     let glide = |current, goal| smooth_toward(current, goal, MOVE_SMOOTHING, delta_seconds);
@@ -469,26 +469,6 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     CAM::SET_CAM_ROT(camera.handle, rotation, ROT_ORDER_YXZ, false);
     CAM::SET_CAM_FOV(camera.handle, camera.fov_degrees);
     STREAMING::SET_FOCUS_POS_AND_VEL(position, game_vector(velocity));
-
-    if let Some((mx, my, look_x_total, look_y_total, applied, raw)) = input_report {
-        let camera_readback = CAM::GET_CAM_ROT(camera.handle, ROT_ORDER_YXZ);
-        let rendered_readback = CAM::GET_FINAL_RENDERED_CAM_ROT(ROT_ORDER_YXZ);
-        // ViceHook's Vector3 is packed; copy fields to aligned scalars before formatting.
-        let sent_x = rotation.x;
-        let sent_y = rotation.y;
-        let sent_z = rotation.z;
-        let cam_x = camera_readback.x;
-        let cam_y = camera_readback.y;
-        let cam_z = camera_readback.z;
-        let rendered_x = rendered_readback.x;
-        let rendered_y = rendered_readback.y;
-        let rendered_z = rendered_readback.z;
-        vicehook::log(&format!(
-            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({sent_x:.4},{sent_y:.4},{sent_z:.4}) cam_readback_rad=({cam_x:.4},{cam_y:.4},{cam_z:.4}) rendered_rad=({rendered_x:.4},{rendered_y:.4},{rendered_z:.4}) focus={} raw_messages={} accepted={} read_errors={} non_mouse={} absolute={} legacy_moves={}",
-            applied.0, applied.1,
-            raw_mouse::is_game_foreground(), raw.0, raw.1, raw.2, raw.3, raw.4, raw.5
-        ));
-    }
 }
 
 fn run_camera_loop() {
@@ -498,7 +478,10 @@ fn run_camera_loop() {
     let mut previous_frame = Instant::now();
     loop {
         let now = Instant::now();
-        let delta_seconds = previous_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
+        let delta_seconds = now
+            .duration_since(previous_frame)
+            .as_secs_f32()
+            .min(MAX_FRAME_SECONDS);
         previous_frame = now;
 
         update_freecam(&mut lock_state(), delta_seconds);
@@ -568,6 +551,19 @@ mod tests {
         assert!((y + 100.0 * MOUSE_RADIANS_PER_COUNT).abs() < 1e-6);
     }
     #[test]
+    fn stick_turn_speed_does_not_depend_on_frame_rate() {
+        let at_30 = stick_to_radians((1.0, 0.0), 1.0 / 30.0).0;
+        let at_60 = stick_to_radians((1.0, 0.0), 1.0 / 60.0).0;
+        assert!((at_30 - 2.0 * at_60).abs() < 1e-6);
+    }
+    #[test]
+    fn wrapping_yaw_keeps_the_gap_to_the_target() {
+        let (mut current, mut target) = (20.0, 20.5);
+        wrap_yaw(&mut current, &mut target);
+        assert!(current.abs() < core::f32::consts::TAU);
+        assert!((target - current - 0.5).abs() < 1e-5);
+    }
+    #[test]
     fn gta_vi_camera_rotation_round_trips_in_radians() {
         let native = Vector3::new(0.25, -0.5, 1.0);
         let pose = native_rotation_to_pose(native);
@@ -591,6 +587,7 @@ mod tests {
         assert!(GAMEPLAY_CONTROL_NAMES.contains(&"INPUT_AIM"));
         assert!(GAMEPLAY_CONTROL_NAMES.contains(&"INPUT_MOVE_LR"));
         assert_ne!(joaat("INPUT_ATTACK"), joaat("INPUT_AIM"));
+        assert_eq!(joaat("adder"), 0xB779_A091);
     }
     #[test]
     fn numpad_decimal_is_the_toggle_key() {
