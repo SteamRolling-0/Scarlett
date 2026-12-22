@@ -73,6 +73,7 @@ extern "system" {
 extern "system" {
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
+    fn GetClassNameW(window: *mut c_void, class_name: *mut u16, max_count: i32) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn GetWindowRect(window: *mut c_void, rect: *mut Rect) -> i32;
     fn SetThreadDpiAwarenessContext(context: isize) -> isize;
@@ -197,11 +198,24 @@ pub fn update_context() {
     unsafe {
         let window = GetForegroundWindow();
         let mut process_id = 0;
-        let focused = !window.is_null()
-            && GetWindowThreadProcessId(window, &mut process_id) != 0
-            && process_id == GetCurrentProcessId();
+        let has_owner = !window.is_null()
+            && GetWindowThreadProcessId(window, &mut process_id) != 0;
+        let same_process = has_owner && process_id == GetCurrentProcessId();
 
-        if !focused {
+        // VODKA may host this plugin in a different process from the actual
+        // GTA window. Accept the known GTA VI window class as well as a
+        // same-process window; requiring the plugin PID rejects real gameplay.
+        let mut class_name = [0u16; 128];
+        let class_len = if !window.is_null() {
+            GetClassNameW(window, class_name.as_mut_ptr(), class_name.len() as i32)
+        } else {
+            0
+        };
+        let gta_window = class_len > 0
+            && String::from_utf16_lossy(&class_name[..class_len as usize])
+                .eq_ignore_ascii_case("sgaWindowClass");
+
+        if !same_process && !gta_window {
             GAME_FOREGROUND.store(false, Ordering::Release);
             return;
         }
