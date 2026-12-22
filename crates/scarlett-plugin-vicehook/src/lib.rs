@@ -533,9 +533,13 @@ fn update_settings_menu(camera: &mut CameraState) {
         return;
     }
 
-    // Consume Enter presses outside text-entry mode so they cannot linger
-    // and accidentally apply when the user opens the editor later.
-    let _ = vicehook::key_pressed(VK_RETURN);
+    // Consume entry/edit keys outside text-entry mode so a press made
+    // before T cannot linger and appear in the value being typed.
+    for key in MENU_INPUT_KEYS {
+        if key != VK_T {
+            let _ = vicehook::key_pressed(key);
+        }
+    }
     if vicehook::key_pressed(VK_T) {
         camera.editing_value = true;
         camera.edit_buffer = [0; 16];
