@@ -30,6 +30,11 @@ const VK_NUMPAD_DECIMAL: u32 = 0x6E;
 const VK_RETURN: u32 = 0x0D;
 const VK_DELETE: u32 = 0x2E;
 const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
+const CAMERA_CONTROL_KEYS: [u32; 19] = [
+    VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
+    VK_A, VK_C, VK_D, VK_E, VK_Q, VK_R, VK_S, VK_W, VK_Z,
+    VK_NUMPAD_DECIMAL, VK_DELETE, VK_RETURN,
+];
 const NUMPAD_ENTER_SCAN_CODE: u8 = 0x1C;
 const ROT_ORDER_YXZ: i32 = 2;
 const DEFAULT_MOVE_SPEED: f32 = 14.0;
@@ -44,17 +49,15 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 16";
+const BUILD: &str = "build 17";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
 const LOOK_SMOOTHING: f32 = 0.14;
 const MOVE_SMOOTHING: f32 = 0.30;
 const FOV_SMOOTHING: f32 = 0.12;
-const VH_BLOCK_KEYBOARD: u32 = 1;
 const VH_BLOCK_PAD_NAV: u32 = 2;
 const VH_BLOCK_MOUSE: u32 = 4;
-const VH_BLOCK_FREECAM: u32 = VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV;
 const HASH_SET_HUD_ENABLED: u64 = 0xE51744387071BD00;
 const HASH_SET_SHOW_MINIMAP_OVERRIDE: u64 = 0xA1EA197B49682366;
 const HASH_SET_PLAYER_CONTROL: u64 = 0xD9EE36D7A7D55161;
@@ -88,7 +91,6 @@ const FOV_SPEED_DEGREES: f32 = 35.0;
 
 
 static NUMPAD_DELETE_PRESSED: AtomicBool = AtomicBool::new(false);
-static NUMPAD_ENTER_PRESSED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct CameraState {
@@ -371,7 +373,13 @@ fn enable_freecam(state: &mut Option<CameraState>) {
 }
 
 fn block_game_controls() {
-    unsafe { sys::blockGameInput(VH_BLOCK_FREECAM | VH_BLOCK_MOUSE) };
+    // Keep pad navigation and mouse clicks from reaching the game, but do not
+    // blanket-block the keyboard: that suppresses unrelated hotkeys such as F9.
+    // Block only keys owned by SCARLETT's camera and menu instead.
+    unsafe { sys::blockGameInput(VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE) };
+    for key in CAMERA_CONTROL_KEYS {
+        unsafe { sys::blockGameKey(key as i32) };
+    }
 
     // GTA VI DISABLE_CONTROL_ACTION expects hashed control names, not indices.
     for hash in GAMEPLAY_CONTROL_HASHES {
@@ -395,11 +403,6 @@ unsafe extern "C" fn scarlett_key_handler(
     if num_delete && is_up_now == 0 && was_down_before == 0 {
         NUMPAD_DELETE_PRESSED.store(true, Ordering::Relaxed);
     }
-    // Num Enter is VK_RETURN with the keypad Enter scan code and extended flag.
-    if vk == VK_RETURN && scan_code == NUMPAD_ENTER_SCAN_CODE && is_extended != 0
-        && is_up_now == 0 && was_down_before == 0 {
-        NUMPAD_ENTER_PRESSED.store(true, Ordering::Relaxed);
-    }
 }
 fn numpad_delete_pressed() -> bool {
     NUMPAD_DELETE_PRESSED.swap(false, Ordering::Relaxed)
@@ -421,22 +424,63 @@ fn update_settings_menu(camera: &mut CameraState) {
 }
 
 fn draw_settings_menu(camera: &CameraState) {
+    // ViceHook's overlay is a separate transparent window. Draw an opaque
+    // panel and selection rows every frame while this menu is open.
+    unsafe {
+        sys::drawRect(0.035, 0.145, 0.43, 0.35, 0x080D18F2);
+        sys::drawRect(0.035, 0.145, 0.43, 0.003, 0x7297CFFF);
+        sys::drawRect(0.035, 0.492, 0.43, 0.003, 0x7297CFFF);
+        sys::drawRect(0.035, 0.145, 0.003, 0.35, 0x7297CFFF);
+        sys::drawRect(0.462, 0.145, 0.003, 0.35, 0x7297CFFF);
+        sys::drawRect(
+            0.052, 0.292, 0.395, 0.058,
+            if camera.selected_setting == 0 { 0x213957E8 } else { 0x121C2CDD },
+        );
+        sys::drawRect(
+            0.052, 0.365, 0.395, 0.058,
+            if camera.selected_setting == 1 { 0x213957E8 } else { 0x121C2CDD },
+        );
+    }
+
     vicehook::draw_text("SCARLETT  |  CAMERA SETTINGS", 0.055, 0.18, 0.026, 0xFFFFFFFF);
     vicehook::draw_text("UP / DOWN: SELECT     LEFT / RIGHT: ADJUST", 0.055, 0.225, 0.016, 0xFFBFC8D8);
     vicehook::draw_text("NUM ENTER: CLOSE MENU", 0.055, 0.26, 0.016, 0xFFBFC8D8);
+
     let sensitivity_marker = if camera.selected_setting == 0 { ">" } else { " " };
     let speed_marker = if camera.selected_setting == 1 { ">" } else { " " };
-    let sensitivity_fill = (((camera.look_sensitivity - MIN_LOOK_SENSITIVITY)
-        / (MAX_LOOK_SENSITIVITY - MIN_LOOK_SENSITIVITY)) * 16.0).round() as usize;
-    let speed_fill = (((camera.move_speed - MIN_MOVE_SPEED)
-        / (MAX_MOVE_SPEED - MIN_MOVE_SPEED)) * 16.0).round() as usize;
-    let sensitivity_bar = format!("{}{}", "=".repeat(sensitivity_fill.min(16)), "-".repeat(16 - sensitivity_fill.min(16)));
-    let speed_bar = format!("{}{}", "=".repeat(speed_fill.min(16)), "-".repeat(16 - speed_fill.min(16)));
-    let sensitivity = format!("{sensitivity_marker} Look sensitivity  [{sensitivity_bar}]  {:.1}x", camera.look_sensitivity);
-    let speed = format!("{speed_marker} Movement speed    [{speed_bar}]  {:.0}", camera.move_speed);
-    vicehook::draw_text(&sensitivity, 0.065, 0.32, 0.021, 0xFFFFFFFF);
-    vicehook::draw_text(&speed, 0.065, 0.37, 0.021, 0xFFFFFFFF);
-    vicehook::draw_text("SHIFT BOOST REMAINS 3x", 0.055, 0.43, 0.015, 0xFFBFC8D8);
+    let sensitivity_ratio = ((camera.look_sensitivity - MIN_LOOK_SENSITIVITY)
+        / (MAX_LOOK_SENSITIVITY - MIN_LOOK_SENSITIVITY)).clamp(0.0, 1.0);
+    let speed_ratio = ((camera.move_speed - MIN_MOVE_SPEED)
+        / (MAX_MOVE_SPEED - MIN_MOVE_SPEED)).clamp(0.0, 1.0);
+    let sensitivity_fill = (sensitivity_ratio * 16.0).round() as usize;
+    let speed_fill = (speed_ratio * 16.0).round() as usize;
+    let sensitivity_bar = format!(
+        "{}{}",
+        "=".repeat(sensitivity_fill.min(16)),
+        "-".repeat(16 - sensitivity_fill.min(16)),
+    );
+    let speed_bar = format!(
+        "{}{}",
+        "=".repeat(speed_fill.min(16)),
+        "-".repeat(16 - speed_fill.min(16)),
+    );
+    let sensitivity = format!(
+        "{sensitivity_marker} Look sensitivity  [{sensitivity_bar}]  {:.1}x",
+        camera.look_sensitivity,
+    );
+    let speed = format!(
+        "{speed_marker} Movement speed    [{speed_bar}]  {:.0}",
+        camera.move_speed,
+    );
+    unsafe {
+        sys::drawRect(0.245, 0.326, 0.17, 0.008, 0x42516AFF);
+        sys::drawRect(0.245, 0.326, 0.17 * sensitivity_ratio, 0.008, 0x55B8FFFF);
+        sys::drawRect(0.245, 0.399, 0.17, 0.008, 0x42516AFF);
+        sys::drawRect(0.245, 0.399, 0.17 * speed_ratio, 0.008, 0x55B8FFFF);
+    }
+    vicehook::draw_text(&sensitivity, 0.065, 0.307, 0.018, 0xFFFFFFFF);
+    vicehook::draw_text(&speed, 0.065, 0.38, 0.018, 0xFFFFFFFF);
+    vicehook::draw_text("SHIFT BOOST REMAINS 3x", 0.055, 0.445, 0.015, 0xFFBFC8D8);
 }
 
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
@@ -469,7 +513,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
-    if NUMPAD_ENTER_PRESSED.swap(false, Ordering::Relaxed) {
+    if raw_mouse::take_numpad_enter_pressed() {
         if let Some(camera) = state.as_mut() {
             camera.menu_open = !camera.menu_open;
             raw_mouse::take();
@@ -707,9 +751,11 @@ mod tests {
         assert!((output.z - 1.0).abs() < 1e-6);
     }
     #[test]
-    fn freecam_blocks_keyboard_and_pad_navigation() {
-        assert_eq!(VH_BLOCK_FREECAM, VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV);
-        assert_eq!(VH_BLOCK_FREECAM, 3);
+    fn freecam_blocks_camera_keys_without_disabling_unrelated_hotkeys() {
+        assert_eq!(VH_BLOCK_PAD_NAV, 2);
+        assert!(CAMERA_CONTROL_KEYS.contains(&VK_RETURN));
+        assert!(CAMERA_CONTROL_KEYS.contains(&VK_NUMPAD_DECIMAL));
+        assert!(!CAMERA_CONTROL_KEYS.contains(&0x78)); // F9 remains available to the game.
     }
     #[test]
     fn gameplay_controls_use_hashed_names() {
