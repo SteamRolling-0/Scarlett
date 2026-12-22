@@ -5,6 +5,7 @@ members = [
     "crates/scarlett-runtime",
     "crates/scarlett-camera",
     "crates/scarlett-bridge",
+    "crates/scarlett-plugin-vicehook",
 ]
 
 [workspace.package]
