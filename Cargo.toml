@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/scarlett-core",
+    "crates/scarlett-runtime",
+    "crates/scarlett-camera",
+    "crates/scarlett-bridge",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
