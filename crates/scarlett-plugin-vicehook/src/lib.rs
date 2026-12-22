@@ -82,7 +82,7 @@ fn key_axis(positive: u32, negative: u32) -> f32 {
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
-    let Some(mut camera) = state.take() else {
+    let Some(camera) = state.take() else {
         return;
     };
 
@@ -158,7 +158,6 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         pose,
         fov_degrees,
         previous_position: world_position,
-        mouse_capture,
     });
 
     vicehook::log("SCARLETT: detached camera enabled");
