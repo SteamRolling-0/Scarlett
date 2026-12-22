@@ -54,9 +54,6 @@ const MAX_LOOK_SENSITIVITY: f32 = 5.0;
 const DEFAULT_BOOST_MULTIPLIER: f32 = 3.0;
 const MIN_BOOST_MULTIPLIER: f32 = 1.0;
 const MAX_BOOST_MULTIPLIER: f32 = 10.0;
-// Numeric entry can exceed slider ranges, while remaining positive and finite.
-const MIN_TYPED_SETTING_VALUE: f32 = 0.01;
-const MAX_TYPED_SETTING_VALUE: f32 = 1_000_000.0;
 const LOOK_SPEED_DEGREES: f32 = 12.0;
 // Rotation per unit of the game's look input, per 1/60 s of stick deflection.
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
@@ -476,12 +473,7 @@ fn append_edit_char(camera: &mut CameraState, character: u8) {
 
 fn parse_custom_setting_value(text: &str) -> Option<f32> {
     let value = text.parse::<f32>().ok()?;
-    if !value.is_finite()
-        || !(MIN_TYPED_SETTING_VALUE..=MAX_TYPED_SETTING_VALUE).contains(&value)
-    {
-        return None;
-    }
-    Some(value)
+    value.is_finite().then_some(value)
 }
 
 fn commit_typed_value(camera: &mut CameraState) -> bool {
@@ -522,9 +514,14 @@ fn update_settings_menu(camera: &mut CameraState) {
         if vicehook::key_pressed(VK_OEM_PERIOD) {
             append_edit_char(camera, b'.');
         }
+        if camera.edit_len == 0
+            && (vicehook::key_pressed(0xBD) || vicehook::key_pressed(0x6D))
+        {
+            append_edit_char(camera, b'-');
+        }
 
         if vicehook::key_pressed(VK_RETURN) && !commit_typed_value(camera) {
-            vicehook::notify("SCARLETT: enter a positive number up to 1000000");
+            vicehook::notify("SCARLETT: enter a valid finite number");
         }
         return;
     }
@@ -921,7 +918,8 @@ mod tests {
         assert_eq!(parse_custom_setting_value("150"), Some(150.0));
         assert_eq!(parse_custom_setting_value("7.5"), Some(7.5));
         assert_eq!(parse_custom_setting_value("25"), Some(25.0));
-        assert_eq!(parse_custom_setting_value("0"), None);
+        assert_eq!(parse_custom_setting_value("0"), Some(0.0));
+        assert_eq!(parse_custom_setting_value("-0.5"), Some(-0.5));
         assert_eq!(parse_custom_setting_value("NaN"), None);
         assert_eq!(parse_custom_setting_value("inf"), None);
     }
