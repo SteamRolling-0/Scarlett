@@ -19,14 +19,8 @@ const USAGE_MOUSE: u16 = 2;
 const MAX_CLASS_CHARS: usize = 128;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct RawInputDevice {
     usage_page: u16,
     usage: u16,
@@ -35,6 +29,7 @@ struct RawInputDevice {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct RawInputHeader {
     kind: u32,
     size: u32,
@@ -43,6 +38,7 @@ struct RawInputHeader {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct RawMouse {
     flags: u16,
     buttons: u32,
