@@ -451,34 +451,22 @@ fn draw_settings_menu(camera: &CameraState) {
         / (MAX_LOOK_SENSITIVITY - MIN_LOOK_SENSITIVITY)).clamp(0.0, 1.0);
     let speed_ratio = ((camera.move_speed - MIN_MOVE_SPEED)
         / (MAX_MOVE_SPEED - MIN_MOVE_SPEED)).clamp(0.0, 1.0);
-    let sensitivity_fill = (sensitivity_ratio * 16.0).round() as usize;
-    let speed_fill = (speed_ratio * 16.0).round() as usize;
-    let sensitivity_bar = format!(
-        "{}{}",
-        "=".repeat(sensitivity_fill.min(16)),
-        "-".repeat(16 - sensitivity_fill.min(16)),
-    );
-    let speed_bar = format!(
-        "{}{}",
-        "=".repeat(speed_fill.min(16)),
-        "-".repeat(16 - speed_fill.min(16)),
-    );
     let sensitivity = format!(
-        "{sensitivity_marker} Look sensitivity  [{sensitivity_bar}]  {:.1}x",
+        "{sensitivity_marker} Look sensitivity  {:.1}x",
         camera.look_sensitivity,
     );
     let speed = format!(
-        "{speed_marker} Movement speed    [{speed_bar}]  {:.0}",
+        "{speed_marker} Movement speed  {:.0}",
         camera.move_speed,
     );
     unsafe {
-        sys::drawRect(0.245, 0.326, 0.17, 0.008, 0x42516AFF);
-        sys::drawRect(0.245, 0.326, 0.17 * sensitivity_ratio, 0.008, 0x55B8FFFF);
-        sys::drawRect(0.245, 0.399, 0.17, 0.008, 0x42516AFF);
-        sys::drawRect(0.245, 0.399, 0.17 * speed_ratio, 0.008, 0x55B8FFFF);
+        sys::drawRect(0.265, 0.334, 0.165, 0.009, 0x42516AFF);
+        sys::drawRect(0.265, 0.334, 0.165 * sensitivity_ratio, 0.009, 0x55B8FFFF);
+        sys::drawRect(0.265, 0.407, 0.165, 0.009, 0x42516AFF);
+        sys::drawRect(0.265, 0.407, 0.165 * speed_ratio, 0.009, 0x55B8FFFF);
     }
-    vicehook::draw_text(&sensitivity, 0.065, 0.307, 0.018, 0xFFFFFFFF);
-    vicehook::draw_text(&speed, 0.065, 0.38, 0.018, 0xFFFFFFFF);
+    vicehook::draw_text(&sensitivity, 0.065, 0.302, 0.018, 0xFFFFFFFF);
+    vicehook::draw_text(&speed, 0.065, 0.375, 0.018, 0xFFFFFFFF);
     vicehook::draw_text("SHIFT BOOST REMAINS 3x", 0.055, 0.445, 0.015, 0xFFBFC8D8);
 }
 
