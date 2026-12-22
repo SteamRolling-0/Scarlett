@@ -35,10 +35,23 @@ const LOOK_SPEED_DEGREES: f32 = 20.0;
 const MOUSE_LOOK_RADIANS_PER_PIXEL: f32 = 0.0010;
 const MAX_MOUSE_DELTA_PIXELS: f32 = 80.0;
 const VH_BLOCK_KEYBOARD: u32 = 1;
+const VH_BLOCK_PAD_NAV: u32 = 2;
 const VH_BLOCK_MOUSE: u32 = 4;
+const VH_BLOCK_MOUSE_POINTER: u32 = 8;
+const VH_BLOCK_FREECAM: u32 = VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE_POINTER;
 const WH_MOUSE_LL: i32 = 14;
 const HC_ACTION: i32 = 0;
 const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_QUIT: u32 = 0x0012;
 const PM_NOREMOVE: u32 = 0;
 const LLMHF_INJECTED: u32 = 1;
@@ -94,6 +107,13 @@ static MOUSE_LAST_X: AtomicI32 = AtomicI32::new(0);
 static MOUSE_LAST_Y: AtomicI32 = AtomicI32::new(0);
 static MOUSE_LAST_VALID: AtomicBool = AtomicBool::new(false);
 static MOUSE_LAST_PINNED: AtomicBool = AtomicBool::new(false);
+// Window/process and cursor state is refreshed once per game tick. The low-level
+// hook callback uses only cached state and atomics; it does not call Win32 APIs.
+static MOUSE_GAME_FOREGROUND: AtomicBool = AtomicBool::new(false);
+static MOUSE_CURSOR_PINNED: AtomicBool = AtomicBool::new(false);
+static MOUSE_CURSOR_CENTER_X: AtomicI32 = AtomicI32::new(0);
+static MOUSE_CURSOR_CENTER_Y: AtomicI32 = AtomicI32::new(0);
+static MOUSE_CURSOR_CENTER_VALID: AtomicBool = AtomicBool::new(false);
 static MOUSE_HOOK_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static NUMPAD_DELETE_PRESSED: AtomicBool = AtomicBool::new(false);
 
@@ -146,45 +166,103 @@ fn mouse_cursor_is_pinned() -> bool {
     }
 }
 
-fn add_mouse_delta(dx:i32, dy:i32) {
-    MOUSE_DELTA_X.fetch_add(dx, Ordering::Relaxed);
-    MOUSE_DELTA_Y.fetch_add(dy, Ordering::Relaxed);
-}
-
-unsafe extern "system" fn mouse_hook_proc(code:i32, w_param:usize, l_param:isize) -> isize {
-    if code >= HC_ACTION && w_param as u32 == WM_MOUSEMOVE && MOUSE_CAPTURE_ACTIVE.load(Ordering::Relaxed) {
-        let event = unsafe { &*(l_param as *const LowLevelMouseData) };
-        let window = unsafe { GetForegroundWindow() };
+// Called on the game script fiber, not from the low-level hook callback. Keeping
+// the Win32 queries out of the callback avoids hook timeouts and input hitching.
+fn refresh_mouse_context() {
+    unsafe {
+        let window = GetForegroundWindow();
         let mut process_id = 0;
-        if !window.is_null() { unsafe { GetWindowThreadProcessId(window, &mut process_id) }; }
+        let has_game_focus = !window.is_null()
+            && GetWindowThreadProcessId(window, &mut process_id) != 0
+            && process_id != 0
+            && process_id == GetCurrentProcessId();
 
-        if process_id != 0 && process_id == unsafe { GetCurrentProcessId() } {
-            if event.flags & LLMHF_INJECTED == 0 {
-                let pinned = mouse_cursor_is_pinned();
-                if pinned {
-                    let mut cursor = WinPoint::default();
-                    if unsafe { GetCursorPos(&mut cursor) } != 0 {
-                        let dx = event.point.x - cursor.x;
-                        let dy = event.point.y - cursor.y;
-                        let had = MOUSE_LAST_VALID.swap(true, Ordering::Relaxed);
-                        let was_pinned = MOUSE_LAST_PINNED.swap(true, Ordering::Relaxed);
-                        MOUSE_LAST_X.store(cursor.x, Ordering::Relaxed);
-                        MOUSE_LAST_Y.store(cursor.y, Ordering::Relaxed);
-                        if had && was_pinned { add_mouse_delta(dx, dy); }
-                    }
-                } else {
-                    let had = MOUSE_LAST_VALID.swap(true, Ordering::Relaxed);
-                    let was_pinned = MOUSE_LAST_PINNED.swap(false, Ordering::Relaxed);
-                    let old_x = MOUSE_LAST_X.swap(event.point.x, Ordering::Relaxed);
-                    let old_y = MOUSE_LAST_Y.swap(event.point.y, Ordering::Relaxed);
-                    if had && !was_pinned {
-                        add_mouse_delta(event.point.x - old_x, event.point.y - old_y);
-                    }
-                }
+        MOUSE_GAME_FOREGROUND.store(has_game_focus, Ordering::Release);
+        if !has_game_focus {
+            MOUSE_LAST_VALID.store(false, Ordering::Relaxed);
+            MOUSE_CURSOR_CENTER_VALID.store(false, Ordering::Release);
+            return;
+        }
+
+        let pinned = mouse_cursor_is_pinned();
+        let was_pinned = MOUSE_LAST_PINNED.swap(pinned, Ordering::Relaxed);
+        MOUSE_CURSOR_PINNED.store(pinned, Ordering::Release);
+        if was_pinned != pinned {
+            MOUSE_LAST_VALID.store(false, Ordering::Relaxed);
+        }
+
+        if pinned {
+            let mut cursor = WinPoint::default();
+            if GetCursorPos(&mut cursor) != 0 {
+                MOUSE_CURSOR_CENTER_X.store(cursor.x, Ordering::Relaxed);
+                MOUSE_CURSOR_CENTER_Y.store(cursor.y, Ordering::Relaxed);
+                MOUSE_CURSOR_CENTER_VALID.store(true, Ordering::Release);
+            } else {
+                MOUSE_CURSOR_CENTER_VALID.store(false, Ordering::Release);
             }
-            return 1; // swallow game-window mouse movement while freecam owns input
+        } else {
+            MOUSE_CURSOR_CENTER_VALID.store(false, Ordering::Relaxed);
         }
     }
+}
+
+fn add_mouse_delta(dx: i32, dy: i32) {
+    // Bound the accumulator as well as the per-frame read. A stalled game tick
+    // must not overflow the counters or produce a huge camera jump on resume.
+    let _ = MOUSE_DELTA_X.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_add(dx).clamp(-4096, 4096))
+    });
+    let _ = MOUSE_DELTA_Y.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_add(dy).clamp(-4096, 4096))
+    });
+}
+
+fn is_mouse_button_or_wheel(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONDOWN | WM_LBUTTONUP
+            | WM_RBUTTONDOWN | WM_RBUTTONUP
+            | WM_MBUTTONDOWN | WM_MBUTTONUP
+            | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+            | WM_XBUTTONDOWN | WM_XBUTTONUP
+    )
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, w_param: usize, l_param: isize) -> isize {
+    if code >= HC_ACTION && MOUSE_CAPTURE_ACTIVE.load(Ordering::Acquire)
+        && MOUSE_GAME_FOREGROUND.load(Ordering::Acquire)
+    {
+        let message = w_param as u32;
+        if message == WM_MOUSEMOVE {
+            let event = unsafe { &*(l_param as *const LowLevelMouseData) };
+
+            if MOUSE_CURSOR_PINNED.load(Ordering::Acquire) {
+                // Compatibility layers can synthesize movement while pinning the
+                // cursor. Those events carry real mouse deltas and must be read.
+                if MOUSE_CURSOR_CENTER_VALID.load(Ordering::Acquire) {
+                    let dx = event.point.x - MOUSE_CURSOR_CENTER_X.load(Ordering::Relaxed);
+                    let dy = event.point.y - MOUSE_CURSOR_CENTER_Y.load(Ordering::Relaxed);
+                    add_mouse_delta(dx, dy);
+                }
+            } else if event.flags & LLMHF_INJECTED == 0 {
+                // With an unpinned cursor, compare successive physical event
+                // positions. Synthetic SetCursorPos warps are ignored.
+                let had_previous = MOUSE_LAST_VALID.swap(true, Ordering::Relaxed);
+                let old_x = MOUSE_LAST_X.swap(event.point.x, Ordering::Relaxed);
+                let old_y = MOUSE_LAST_Y.swap(event.point.y, Ordering::Relaxed);
+                if had_previous {
+                    add_mouse_delta(event.point.x - old_x, event.point.y - old_y);
+                }
+            }
+
+            return 1; // mouse motion belongs exclusively to the detached camera
+        }
+
+        if is_mouse_button_or_wheel(message) {
+            return 1; // eat clicks and wheel before they can reach gameplay
+        }
+    }
+
     unsafe { CallNextHookEx(core::ptr::null_mut(), code, w_param, l_param) }
 }
 
@@ -227,7 +305,10 @@ fn start_mouse_hook() {
 }
 
 fn stop_mouse_hook() {
-    MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+    MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Release);
+    MOUSE_GAME_FOREGROUND.store(false, Ordering::Release);
+    MOUSE_CURSOR_PINNED.store(false, Ordering::Relaxed);
+    MOUSE_CURSOR_CENTER_VALID.store(false, Ordering::Relaxed);
     let id = MOUSE_HOOK_THREAD_ID.load(Ordering::Relaxed);
     if id != 0 { unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) }; }
     let handle = MOUSE_HOOK_THREAD.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -238,13 +319,17 @@ fn stop_mouse_hook() {
 fn reset_mouse_input_baseline() {
     MOUSE_DELTA_X.store(0, Ordering::Relaxed);
     MOUSE_DELTA_Y.store(0, Ordering::Relaxed);
-    let mut cursor = WinPoint::default();
-    if unsafe { GetCursorPos(&mut cursor) } != 0 {
-        MOUSE_LAST_X.store(cursor.x, Ordering::Relaxed);
-        MOUSE_LAST_Y.store(cursor.y, Ordering::Relaxed);
-        MOUSE_LAST_PINNED.store(mouse_cursor_is_pinned(), Ordering::Relaxed);
-        MOUSE_LAST_VALID.store(true, Ordering::Relaxed);
-    } else { MOUSE_LAST_VALID.store(false, Ordering::Relaxed); }
+    MOUSE_LAST_VALID.store(false, Ordering::Relaxed);
+    refresh_mouse_context();
+
+    if !MOUSE_CURSOR_PINNED.load(Ordering::Relaxed) {
+        let mut cursor = WinPoint::default();
+        if unsafe { GetCursorPos(&mut cursor) } != 0 {
+            MOUSE_LAST_X.store(cursor.x, Ordering::Relaxed);
+            MOUSE_LAST_Y.store(cursor.y, Ordering::Relaxed);
+            MOUSE_LAST_VALID.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn mouse_pixels_to_radians(dx:f32, dy:f32) -> (f32, f32) {
@@ -269,7 +354,10 @@ fn apply_mouse_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: 
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
-    MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+    MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Release);
+    MOUSE_GAME_FOREGROUND.store(false, Ordering::Release);
+    MOUSE_CURSOR_PINNED.store(false, Ordering::Relaxed);
+    MOUSE_CURSOR_CENTER_VALID.store(false, Ordering::Relaxed);
     reset_mouse_input_baseline();
     let Some(camera) = state.take() else {
         return;
@@ -283,6 +371,7 @@ fn cleanup(state: &mut Option<CameraState>) {
     STREAMING::CLEAR_FOCUS();
 
     if camera.player.valid() && ENTITY::DOES_ENTITY_EXIST(camera.player) {
+        PLAYER::DISABLE_PLAYER_FIRING(PLAYER::GET_PLAYER_INDEX() as u64, false);
         ENTITY::FREEZE_ENTITY_POSITION(camera.player, false);
     }
 }
@@ -342,7 +431,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     STREAMING::SET_FOCUS_POS_AND_VEL(position, Vector3::new(0.0, 0.0, 0.0));
 
     reset_mouse_input_baseline();
-    MOUSE_CAPTURE_ACTIVE.store(MOUSE_HOOK_READY.load(Ordering::Relaxed), Ordering::Relaxed);
+    MOUSE_CAPTURE_ACTIVE.store(MOUSE_HOOK_READY.load(Ordering::Acquire), Ordering::Release);
 
     *state = Some(CameraState {
         handle: camera,
@@ -352,6 +441,10 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         previous_position: world_position,
     });
 
+    // Block input on the same tick as activation; do not leave a one-frame
+    // window in which the equipped weapon or player controls can react.
+    block_game_controls();
+
     vicehook::log("SCARLETT: detached camera enabled");
     if !MOUSE_HOOK_READY.load(Ordering::Relaxed) {
         vicehook::notify("SCARLETT: mouse hook unavailable; check ViceHook.log");
@@ -360,15 +453,18 @@ fn enable_freecam(state: &mut Option<CameraState>) {
 }
 
 fn block_game_controls() {
-    // Block the game's complete keyboard path and mouse buttons/wheel.
-    // ViceHook's own key handler still supplies SCARLETT's movement key state.
-    unsafe { sys::blockGameInput(VH_BLOCK_KEYBOARD | VH_BLOCK_MOUSE) };
+    // ViceHook 0.29.2 defines VH_BLOCK_MOUSE_POINTER (8), which withholds
+    // cursor-pinned mouse movement as well as clicks/wheel. PAD_NAV blocks the
+    // d-pad/A/B path; native actions below cover the remaining mapped controls.
+    unsafe { sys::blockGameInput(VH_BLOCK_FREECAM | VH_BLOCK_MOUSE) };
 
-    // Cover all known GTA VI player control ids, not only the previous weapon/
-    // attack subset. This prevents player movement, look, combat and pad actions.
     for control in 0..=LAST_GAME_CONTROL {
         PAD::DISABLE_CONTROL_ACTION(0, control, true);
     }
+
+    // Independent player-level firing guard in case an attack path bypasses
+    // the normal control-action mapping.
+    PLAYER::DISABLE_PLAYER_FIRING(PLAYER::GET_PLAYER_INDEX() as u64, true);
 }
 
 unsafe extern "C" fn scarlett_key_handler(
@@ -411,6 +507,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
+    refresh_mouse_context();
     block_game_controls();
 
     if toggle_off {
@@ -574,6 +671,11 @@ mod tests {
         let d=mouse_pixels_to_radians(500.0,-500.0);
         assert!((d.0-MAX_MOUSE_DELTA_PIXELS*MOUSE_LOOK_RADIANS_PER_PIXEL).abs()<1e-6);
         assert!((d.1+MAX_MOUSE_DELTA_PIXELS*MOUSE_LOOK_RADIANS_PER_PIXEL).abs()<1e-6);
+    }
+    #[test]
+    fn freecam_blocks_keyboard_mouse_pointer_and_pad_navigation() {
+        assert_eq!(VH_BLOCK_FREECAM, VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE_POINTER);
+        assert_eq!(VH_BLOCK_FREECAM, 11);
     }
     #[test]
     fn numpad_decimal_is_the_toggle_key() {
