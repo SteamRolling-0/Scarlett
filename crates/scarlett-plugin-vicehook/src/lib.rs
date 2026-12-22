@@ -59,7 +59,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 18";
+const BUILD: &str = "build 19";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -563,33 +563,45 @@ fn slider_ratio(value: f32, minimum: f32, maximum: f32) -> f32 {
 }
 
 fn draw_settings_menu(camera: &CameraState) {
-    // Compact top-left card with a quiet header, aligned setting rows and
-    // clear slider tracks. The selected row gets a subtle brighter surface.
-    unsafe {
-        sys::drawRect(0.025, 0.025, 0.445, 0.435, 0x0B1220F4);
-        sys::drawRect(0.025, 0.025, 0.445, 0.003, 0x5AA9EFFF);
-        sys::drawRect(0.025, 0.025, 0.003, 0.435, 0x34445FFF);
-        sys::drawRect(0.467, 0.025, 0.003, 0.435, 0x34445FFF);
-        sys::drawRect(0.025, 0.457, 0.445, 0.003, 0x34445FFF);
+    // A slim, understated overlay: dark translucent surface, quiet dividers,
+    // one restrained accent, and a consistent label/value/slider grid.
+    const PANEL_X: f32 = 0.024;
+    const PANEL_Y: f32 = 0.030;
+    const PANEL_W: f32 = 0.342;
+    const PANEL_H: f32 = 0.346;
+    const ROW_X: f32 = 0.035;
+    const ROW_W: f32 = 0.320;
+    const TRACK_X: f32 = 0.045;
+    const TRACK_W: f32 = 0.295;
+    let row_y = [0.119, 0.187, 0.255];
 
-        let row_y = [0.135, 0.225, 0.315];
+    unsafe {
+        // Main surface and fine outer/top edges.
+        sys::drawRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 0x0A1119EF);
+        sys::drawRect(PANEL_X, PANEL_Y, PANEL_W, 0.002, 0x79AFC8FF);
+        sys::drawRect(PANEL_X, PANEL_Y, 0.0015, PANEL_H, 0x263541C0);
+        sys::drawRect(PANEL_X + PANEL_W - 0.0015, PANEL_Y, 0.0015, PANEL_H, 0x263541C0);
+
+        // Header divider.
+        sys::drawRect(ROW_X, 0.104, ROW_W, 0.001, 0x34424D99);
+
         for (index, y) in row_y.iter().enumerate() {
-            sys::drawRect(
-                0.043,
-                *y,
-                0.409,
-                0.075,
-                if camera.selected_setting == index {
-                    0x1B2B40F2
-                } else {
-                    0x111B2AF0
-                },
-            );
+            if camera.selected_setting == index {
+                sys::drawRect(ROW_X, *y - 0.003, ROW_W, 0.061, 0x17232DDC);
+                sys::drawRect(ROW_X, *y - 0.003, 0.002, 0.061, 0x83B8D1FF);
+            }
+            if index < 2 {
+                sys::drawRect(ROW_X + 0.009, *y + 0.062, ROW_W - 0.009, 0.001, 0x34424D70);
+            }
         }
+
+        // Footer divider.
+        sys::drawRect(ROW_X, 0.326, ROW_W, 0.001, 0x34424D99);
     }
 
-    vicehook::draw_text("SCARLETT", 0.047, 0.052, 0.025, 0xFFFFFFFF);
-    vicehook::draw_text("CAMERA SETTINGS", 0.047, 0.087, 0.014, 0x91A7C5FF);
+    vicehook::draw_text("SCARLETT", 0.043, 0.047, 0.019, 0xF1F5F8FF);
+    vicehook::draw_text("CAMERA SETTINGS", 0.043, 0.076, 0.010, 0x91A2B0FF);
+    vicehook::draw_text("NUM ENTER  CLOSE", 0.254, 0.060, 0.0085, 0x8495A3FF);
 
     let rows = [
         (
@@ -608,34 +620,47 @@ fn draw_settings_menu(camera: &CameraState) {
             slider_ratio(camera.boost_multiplier, MIN_BOOST_MULTIPLIER, MAX_BOOST_MULTIPLIER),
         ),
     ];
-    let row_y = [0.135, 0.225, 0.315];
+
     for (index, ((label, value, ratio), y)) in rows.iter().zip(row_y).enumerate() {
-        let marker = if camera.selected_setting == index { "▸ " } else { "  " };
-        let heading = format!("{marker}{label}");
-        vicehook::draw_text(&heading, 0.054, y + 0.009, 0.014, 0xB5C5D9FF);
-        vicehook::draw_text(value, 0.054, y + 0.034, 0.019, 0xFFFFFFFF);
+        let label_color = if camera.selected_setting == index {
+            0xD6E0E8FF
+        } else {
+            0xA8B5C0FF
+        };
+        vicehook::draw_text(label, 0.045, y + 0.004, 0.0105, label_color);
+        vicehook::draw_text(value, 0.254, y + 0.002, 0.0135, 0xF0F4F7FF);
+
         let ratio = *ratio;
+        let knob_x = (TRACK_X + TRACK_W * ratio - 0.002).clamp(TRACK_X, TRACK_X + TRACK_W - 0.004);
         unsafe {
-            sys::drawRect(0.250, y + 0.040, 0.180, 0.009, 0x34445FFF);
-            sys::drawRect(0.250, y + 0.040, 0.180 * ratio, 0.009, 0x58B6FFFF);
-            sys::drawRect(0.250 + 0.180 * ratio - 0.003, y + 0.035, 0.006, 0.019, 0xEAF6FFFF);
+            sys::drawRect(TRACK_X, y + 0.035, TRACK_W, 0.004, 0x35424DFF);
+            if ratio > 0.0 {
+                sys::drawRect(TRACK_X, y + 0.035, TRACK_W * ratio, 0.004, 0x79AFC8FF);
+            }
+            sys::drawRect(knob_x, y + 0.031, 0.004, 0.012, 0xDCE8EEFF);
         }
     }
 
     if camera.editing_value {
         let typed = core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("");
-        let entry = format!("VALUE: {typed}_    ENTER APPLY   ESC CANCEL");
-        vicehook::draw_text(&entry, 0.047, 0.407, 0.014, 0xFFFFFFFF);
+        let entry = format!("VALUE  {typed}_   ENTER APPLY   ESC CANCEL");
+        vicehook::draw_text(&entry, 0.043, 0.337, 0.009, 0xE5EDF2FF);
     } else {
         vicehook::draw_text(
-            "UP / DOWN SELECT     LEFT / RIGHT ADJUST     T TYPE VALUE",
-            0.047,
-            0.407,
-            0.012,
-            0x91A7C5FF,
+            "UP / DOWN  SELECT     LEFT / RIGHT  ADJUST",
+            0.043,
+            0.337,
+            0.0085,
+            0xA6B4BFFF,
+        );
+        vicehook::draw_text(
+            "T  TYPE VALUE",
+            0.043,
+            0.354,
+            0.0085,
+            0x81919EFF,
         );
     }
-    vicehook::draw_text("NUM ENTER CLOSES MENU", 0.047, 0.435, 0.011, 0x7186A5FF);
 }
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if state.is_none() {
