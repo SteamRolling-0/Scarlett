@@ -26,10 +26,19 @@ const VK_R: u32 = 0x52;
 const VK_S: u32 = 0x53;
 const VK_W: u32 = 0x57;
 const VK_Z: u32 = 0x5A;
+const VK_T: u32 = 0x54;
+const VK_BACK: u32 = 0x08;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_OEM_PERIOD: u32 = 0xBE;
 const VK_NUMPAD_DECIMAL: u32 = 0x6E;
 const VK_RETURN: u32 = 0x0D;
 const VK_DELETE: u32 = 0x2E;
 const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
+const MENU_INPUT_KEYS: [u32; 28] = [
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    VK_OEM_PERIOD, VK_NUMPAD_DECIMAL, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, 0xBD, 0x6D,
+];
 const CAMERA_CONTROL_KEYS: [u32; 19] = [
     VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
     VK_A, VK_C, VK_D, VK_E, VK_Q, VK_R, VK_S, VK_W, VK_Z,
@@ -38,17 +47,22 @@ const CAMERA_CONTROL_KEYS: [u32; 19] = [
 const ROT_ORDER_YXZ: i32 = 2;
 const DEFAULT_MOVE_SPEED: f32 = 14.0;
 const MIN_MOVE_SPEED: f32 = 2.0;
-const MAX_MOVE_SPEED: f32 = 40.0;
+const MAX_MOVE_SPEED: f32 = 100.0;
 const DEFAULT_LOOK_SENSITIVITY: f32 = 1.0;
 const MIN_LOOK_SENSITIVITY: f32 = 0.2;
-const MAX_LOOK_SENSITIVITY: f32 = 3.0;
-const BOOST_MULTIPLIER: f32 = 3.0;
+const MAX_LOOK_SENSITIVITY: f32 = 5.0;
+const DEFAULT_BOOST_MULTIPLIER: f32 = 3.0;
+const MIN_BOOST_MULTIPLIER: f32 = 1.0;
+const MAX_BOOST_MULTIPLIER: f32 = 10.0;
+// Numeric entry can exceed slider ranges, while remaining positive and finite.
+const MIN_TYPED_SETTING_VALUE: f32 = 0.01;
+const MAX_TYPED_SETTING_VALUE: f32 = 1_000_000.0;
 const LOOK_SPEED_DEGREES: f32 = 12.0;
 // Rotation per unit of the game's look input, per 1/60 s of stick deflection.
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 17";
+const BUILD: &str = "build 18";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -105,8 +119,12 @@ struct CameraState {
     previous_position: Vec3,
     look_sensitivity: f32,
     move_speed: f32,
+    boost_multiplier: f32,
     menu_open: bool,
     selected_setting: usize,
+    editing_value: bool,
+    edit_buffer: [u8; 16],
+    edit_len: usize,
 }
 
 static CAMERA_STATE: Mutex<Option<CameraState>> = Mutex::new(None);
@@ -355,8 +373,12 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         previous_position: world_position,
         look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
         move_speed: DEFAULT_MOVE_SPEED,
+        boost_multiplier: DEFAULT_BOOST_MULTIPLIER,
         menu_open: false,
         selected_setting: 0,
+        editing_value: false,
+        edit_buffer: [0; 16],
+        edit_len: 0,
     });
 
     raw_mouse::set_capture_active(true);
@@ -365,19 +387,24 @@ fn enable_freecam(state: &mut Option<CameraState>) {
 
     // Block input on the same tick as activation; do not leave a one-frame
     // window in which the equipped weapon or player controls can react.
-    block_game_controls();
+    block_game_controls(false);
 
     vicehook::log("SCARLETT: detached camera enabled");
     vicehook::notify("SCARLETT freecam enabled — Num Delete to exit");
 }
 
-fn block_game_controls() {
+fn block_game_controls(menu_open: bool) {
     // Keep pad navigation and mouse clicks from reaching the game, but do not
     // blanket-block the keyboard: that suppresses unrelated hotkeys such as F9.
     // Block only keys owned by SCARLETT's camera and menu instead.
     unsafe { sys::blockGameInput(VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE) };
     for key in CAMERA_CONTROL_KEYS {
         unsafe { sys::blockGameKey(key as i32) };
+    }
+    if menu_open {
+        for key in MENU_INPUT_KEYS {
+            unsafe { sys::blockGameKey(key as i32) };
+        }
     }
 
     // GTA VI DISABLE_CONTROL_ACTION expects hashed control names, not indices.
@@ -407,69 +434,204 @@ fn numpad_delete_pressed() -> bool {
     NUMPAD_DELETE_PRESSED.swap(false, Ordering::Relaxed)
 }
 
+fn selected_setting_value(camera: &CameraState) -> f32 {
+    match camera.selected_setting {
+        0 => camera.look_sensitivity,
+        1 => camera.move_speed,
+        _ => camera.boost_multiplier,
+    }
+}
+
+fn set_selected_setting_value(camera: &mut CameraState, value: f32) {
+    match camera.selected_setting {
+        0 => camera.look_sensitivity = value,
+        1 => camera.move_speed = value,
+        _ => camera.boost_multiplier = value,
+    }
+}
+
+fn adjust_selected_setting(camera: &mut CameraState, direction: f32) {
+    match camera.selected_setting {
+        0 => {
+            camera.look_sensitivity =
+                (camera.look_sensitivity + direction * 0.1)
+                    .clamp(MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY);
+        }
+        1 => {
+            camera.move_speed =
+                (camera.move_speed + direction).clamp(MIN_MOVE_SPEED, MAX_MOVE_SPEED);
+        }
+        _ => {
+            camera.boost_multiplier =
+                (camera.boost_multiplier + direction * 0.1)
+                    .clamp(MIN_BOOST_MULTIPLIER, MAX_BOOST_MULTIPLIER);
+        }
+    }
+}
+
+fn append_edit_char(camera: &mut CameraState, character: u8) {
+    if camera.edit_len >= camera.edit_buffer.len() {
+        return;
+    }
+    if character == b'.'
+        && camera.edit_buffer[..camera.edit_len].contains(&b'.')
+    {
+        return;
+    }
+    camera.edit_buffer[camera.edit_len] = character;
+    camera.edit_len += 1;
+}
+
+fn commit_typed_value(camera: &mut CameraState) -> bool {
+    let Ok(text) = core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]) else {
+        return false;
+    };
+    let Ok(value) = text.parse::<f32>() else {
+        return false;
+    };
+    if !value.is_finite()
+        || !(MIN_TYPED_SETTING_VALUE..=MAX_TYPED_SETTING_VALUE).contains(&value)
+    {
+        return false;
+    }
+    set_selected_setting_value(camera, value);
+    camera.editing_value = false;
+    camera.edit_len = 0;
+    camera.edit_buffer = [0; 16];
+    true
+}
+
 fn update_settings_menu(camera: &mut CameraState) {
+    if camera.editing_value {
+        if vicehook::key_pressed(VK_ESCAPE) {
+            camera.editing_value = false;
+            camera.edit_len = 0;
+            camera.edit_buffer = [0; 16];
+            return;
+        }
+
+        if vicehook::key_pressed(VK_BACK) && camera.edit_len > 0 {
+            camera.edit_len -= 1;
+            camera.edit_buffer[camera.edit_len] = 0;
+        }
+
+        for digit in 0..10u32 {
+            if vicehook::key_pressed(0x30 + digit)
+                || vicehook::key_pressed(0x60 + digit)
+            {
+                append_edit_char(camera, b'0' + digit as u8);
+            }
+        }
+        if vicehook::key_pressed(VK_OEM_PERIOD)
+            || vicehook::key_pressed(VK_NUMPAD_DECIMAL)
+        {
+            append_edit_char(camera, b'.');
+        }
+
+        if vicehook::key_pressed(VK_RETURN) {
+            if !commit_typed_value(camera) {
+                vicehook::notify("SCARLETT: enter a positive number up to 1000000");
+            }
+        }
+        return;
+    }
+
+    if vicehook::key_pressed(VK_T) {
+        camera.editing_value = true;
+        camera.edit_buffer = [0; 16];
+        camera.edit_len = 0;
+        return;
+    }
+
     if vicehook::key_pressed(VK_UP) || vicehook::key_pressed(VK_DOWN) {
-        camera.selected_setting = (camera.selected_setting + 1) % 2;
+        camera.selected_setting = (camera.selected_setting + 1) % 3;
     }
     let increase = vicehook::key_pressed(VK_RIGHT);
     let decrease = vicehook::key_pressed(VK_LEFT);
     let direction = if increase { 1.0 } else if decrease { -1.0 } else { 0.0 };
-    match camera.selected_setting {
-        0 => camera.look_sensitivity = (camera.look_sensitivity + direction * 0.1)
-            .clamp(MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY),
-        _ => camera.move_speed = (camera.move_speed + direction)
-            .clamp(MIN_MOVE_SPEED, MAX_MOVE_SPEED),
+    if direction != 0.0 {
+        adjust_selected_setting(camera, direction);
     }
+}
+
+fn slider_ratio(value: f32, minimum: f32, maximum: f32) -> f32 {
+    ((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0)
 }
 
 fn draw_settings_menu(camera: &CameraState) {
-    // ViceHook's overlay is a separate transparent window. Draw an opaque
-    // panel and selection rows every frame while this menu is open.
+    // Compact top-left card with a quiet header, aligned setting rows and
+    // clear slider tracks. The selected row gets a subtle brighter surface.
     unsafe {
-        sys::drawRect(0.035, 0.145, 0.43, 0.35, 0x080D18F2);
-        sys::drawRect(0.035, 0.145, 0.43, 0.003, 0x7297CFFF);
-        sys::drawRect(0.035, 0.492, 0.43, 0.003, 0x7297CFFF);
-        sys::drawRect(0.035, 0.145, 0.003, 0.35, 0x7297CFFF);
-        sys::drawRect(0.462, 0.145, 0.003, 0.35, 0x7297CFFF);
-        sys::drawRect(
-            0.052, 0.292, 0.395, 0.058,
-            if camera.selected_setting == 0 { 0x213957E8 } else { 0x121C2CDD },
-        );
-        sys::drawRect(
-            0.052, 0.365, 0.395, 0.058,
-            if camera.selected_setting == 1 { 0x213957E8 } else { 0x121C2CDD },
-        );
+        sys::drawRect(0.025, 0.025, 0.445, 0.435, 0x0B1220F4);
+        sys::drawRect(0.025, 0.025, 0.445, 0.003, 0x5AA9EFFF);
+        sys::drawRect(0.025, 0.025, 0.003, 0.435, 0x34445FFF);
+        sys::drawRect(0.467, 0.025, 0.003, 0.435, 0x34445FFF);
+        sys::drawRect(0.025, 0.457, 0.445, 0.003, 0x34445FFF);
+
+        let row_y = [0.135, 0.225, 0.315];
+        for (index, y) in row_y.iter().enumerate() {
+            sys::drawRect(
+                0.043,
+                *y,
+                0.409,
+                0.075,
+                if camera.selected_setting == index {
+                    0x1B2B40F2
+                } else {
+                    0x111B2AF0
+                },
+            );
+        }
     }
 
-    vicehook::draw_text("SCARLETT  |  CAMERA SETTINGS", 0.055, 0.18, 0.026, 0xFFFFFFFF);
-    vicehook::draw_text("UP / DOWN: SELECT     LEFT / RIGHT: ADJUST", 0.055, 0.225, 0.016, 0xFFBFC8D8);
-    vicehook::draw_text("NUM ENTER: CLOSE MENU", 0.055, 0.26, 0.016, 0xFFBFC8D8);
+    vicehook::draw_text("SCARLETT", 0.047, 0.052, 0.025, 0xFFFFFFFF);
+    vicehook::draw_text("CAMERA SETTINGS", 0.047, 0.087, 0.014, 0x91A7C5FF);
 
-    let sensitivity_marker = if camera.selected_setting == 0 { ">" } else { " " };
-    let speed_marker = if camera.selected_setting == 1 { ">" } else { " " };
-    let sensitivity_ratio = ((camera.look_sensitivity - MIN_LOOK_SENSITIVITY)
-        / (MAX_LOOK_SENSITIVITY - MIN_LOOK_SENSITIVITY)).clamp(0.0, 1.0);
-    let speed_ratio = ((camera.move_speed - MIN_MOVE_SPEED)
-        / (MAX_MOVE_SPEED - MIN_MOVE_SPEED)).clamp(0.0, 1.0);
-    let sensitivity = format!(
-        "{sensitivity_marker} Look sensitivity  {:.1}x",
-        camera.look_sensitivity,
-    );
-    let speed = format!(
-        "{speed_marker} Movement speed  {:.0}",
-        camera.move_speed,
-    );
-    unsafe {
-        sys::drawRect(0.265, 0.334, 0.165, 0.009, 0x42516AFF);
-        sys::drawRect(0.265, 0.334, 0.165 * sensitivity_ratio, 0.009, 0x55B8FFFF);
-        sys::drawRect(0.265, 0.407, 0.165, 0.009, 0x42516AFF);
-        sys::drawRect(0.265, 0.407, 0.165 * speed_ratio, 0.009, 0x55B8FFFF);
+    let rows = [
+        (
+            "LOOK SENSITIVITY",
+            format!("{:.1}x", camera.look_sensitivity),
+            slider_ratio(camera.look_sensitivity, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY),
+        ),
+        (
+            "MOVEMENT SPEED",
+            format!("{:.1} u/s", camera.move_speed),
+            slider_ratio(camera.move_speed, MIN_MOVE_SPEED, MAX_MOVE_SPEED),
+        ),
+        (
+            "SHIFT BOOST",
+            format!("{:.1}x", camera.boost_multiplier),
+            slider_ratio(camera.boost_multiplier, MIN_BOOST_MULTIPLIER, MAX_BOOST_MULTIPLIER),
+        ),
+    ];
+    let row_y = [0.135, 0.225, 0.315];
+    for (index, ((label, value, ratio), y)) in rows.iter().zip(row_y).enumerate() {
+        let marker = if camera.selected_setting == index { "▸ " } else { "  " };
+        let heading = format!("{marker}{label}");
+        vicehook::draw_text(&heading, 0.054, y + 0.009, 0.014, 0xB5C5D9FF);
+        vicehook::draw_text(value, 0.054, y + 0.034, 0.019, 0xFFFFFFFF);
+        unsafe {
+            sys::drawRect(0.250, y + 0.040, 0.180, 0.009, 0x34445FFF);
+            sys::drawRect(0.250, y + 0.040, 0.180 * ratio, 0.009, 0x58B6FFFF);
+            sys::drawRect(0.250 + 0.180 * ratio - 0.003, y + 0.035, 0.006, 0.019, 0xEAF6FFFF);
+        }
     }
-    vicehook::draw_text(&sensitivity, 0.065, 0.302, 0.018, 0xFFFFFFFF);
-    vicehook::draw_text(&speed, 0.065, 0.375, 0.018, 0xFFFFFFFF);
-    vicehook::draw_text("SHIFT BOOST REMAINS 3x", 0.055, 0.445, 0.015, 0xFFBFC8D8);
+
+    if camera.editing_value {
+        let typed = core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("");
+        let entry = format!("VALUE: {typed}_    ENTER APPLY   ESC CANCEL");
+        vicehook::draw_text(&entry, 0.047, 0.407, 0.014, 0xFFFFFFFF);
+    } else {
+        vicehook::draw_text(
+            "UP / DOWN SELECT     LEFT / RIGHT ADJUST     T TYPE VALUE",
+            0.047,
+            0.407,
+            0.012,
+            0x91A7C5FF,
+        );
+    }
+    vicehook::draw_text("NUM ENTER CLOSES MENU", 0.047, 0.435, 0.011, 0x7186A5FF);
 }
-
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if state.is_none() {
         if numpad_delete_pressed() {
@@ -492,7 +654,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
-    block_game_controls();
+    block_game_controls(snapshot.menu_open);
 
     if toggle_off {
         cleanup(state);
@@ -502,13 +664,18 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
     if raw_mouse::take_numpad_enter_pressed() {
         if let Some(camera) = state.as_mut() {
-            camera.menu_open = !camera.menu_open;
-            raw_mouse::take();
-            vicehook::notify(if camera.menu_open {
-                "SCARLETT camera settings opened"
+            if camera.menu_open && camera.editing_value {
+                // Leave Enter queued for the numeric editor to apply the value.
             } else {
-                "SCARLETT camera settings closed"
-            });
+                let _ = vicehook::key_pressed(VK_RETURN);
+                camera.menu_open = !camera.menu_open;
+                raw_mouse::take();
+                vicehook::notify(if camera.menu_open {
+                    "SCARLETT camera settings opened"
+                } else {
+                    "SCARLETT camera settings closed"
+                });
+            }
         }
     }
     if let Some(camera) = state.as_mut() {
@@ -581,7 +748,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     orientation.roll = ease(orientation.roll, target.roll);
     wrap_yaw(&mut orientation.yaw, &mut camera.target_orientation.yaw);
 
-    let boost = if vicehook::key_down(VK_SHIFT) { BOOST_MULTIPLIER } else { 1.0 };
+    let boost = if vicehook::key_down(VK_SHIFT) { camera.boost_multiplier } else { 1.0 };
     let glide = |current, goal| smooth_toward(current, goal, MOVE_SMOOTHING, delta_seconds);
     camera.movement = MoveInput {
         forward: glide(camera.movement.forward, key_axis(VK_W, VK_S)),
@@ -743,6 +910,20 @@ mod tests {
         assert!(CAMERA_CONTROL_KEYS.contains(&VK_RETURN));
         assert!(CAMERA_CONTROL_KEYS.contains(&VK_NUMPAD_DECIMAL));
         assert!(!CAMERA_CONTROL_KEYS.contains(&0x78)); // F9 remains available to the game.
+    }
+    #[test]
+    fn slider_ranges_match_requested_limits() {
+        assert_eq!(MAX_MOVE_SPEED, 100.0);
+        assert_eq!(MAX_LOOK_SENSITIVITY, 5.0);
+        assert_eq!(MAX_BOOST_MULTIPLIER, 10.0);
+        assert_eq!(slider_ratio(200.0, MIN_MOVE_SPEED, MAX_MOVE_SPEED), 1.0);
+        assert_eq!(slider_ratio(8.0, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY), 1.0);
+    }
+    #[test]
+    fn typed_value_range_allows_values_beyond_slider_limits() {
+        assert!(150.0 > MAX_MOVE_SPEED);
+        assert!(7.0 > MAX_LOOK_SENSITIVITY);
+        assert!(MAX_TYPED_SETTING_VALUE > MAX_MOVE_SPEED);
     }
     #[test]
     fn gameplay_controls_use_hashed_names() {
