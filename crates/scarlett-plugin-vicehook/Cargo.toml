@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-vicehook = { git = "https://github.com/0x000NULL/vicehook", tag = "v0.28.1" }
+vicehook = { git = "https://github.com/0x000NULL/vicehook", tag = "v0.29.2" }
 
 [profile.release]
 panic = "unwind"
