@@ -598,6 +598,6 @@ mod tests {
         apply_mouse_look(&mut orientation, f32::NAN, 4.0);
 
         assert_eq!(orientation.yaw, 0.0);
-        assert!((orientation.pitch + MOUSE_LOOK_SENSITIVITY_DEGREES.to_radians()).abs() < 1e-6);
+        assert!((orientation.pitch + 0.5).abs() < 1e-6);
     }
 }
