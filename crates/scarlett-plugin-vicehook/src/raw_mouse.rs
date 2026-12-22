@@ -267,10 +267,10 @@ pub fn update_context() {
 }
 
 fn add_delta(dx: i32, dy: i32) {
-    let _ = DELTA_X.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = DELTA_X.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(dx).clamp(-4096, 4096))
     });
-    let _ = DELTA_Y.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = DELTA_Y.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(dy).clamp(-4096, 4096))
     });
 }
@@ -340,7 +340,7 @@ unsafe extern "system" fn raw_window_proc(
         let proc: WindowProc = unsafe { core::mem::transmute(previous) };
         unsafe { CallWindowProcW(Some(proc), window, message, w_param, l_param) }
     } else {
-        unsafe { 0 }
+        0
     }
 }
 
