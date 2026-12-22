@@ -27,17 +27,24 @@ const VK_S: u32 = 0x53;
 const VK_W: u32 = 0x57;
 const VK_Z: u32 = 0x5A;
 const VK_NUMPAD_DECIMAL: u32 = 0x6E;
+const VK_RETURN: u32 = 0x0D;
 const VK_DELETE: u32 = 0x2E;
 const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
+const NUMPAD_ENTER_SCAN_CODE: u8 = 0x1C;
 const ROT_ORDER_YXZ: i32 = 2;
-const BASE_SPEED: f32 = 14.0;
+const DEFAULT_MOVE_SPEED: f32 = 14.0;
+const MIN_MOVE_SPEED: f32 = 2.0;
+const MAX_MOVE_SPEED: f32 = 40.0;
+const DEFAULT_LOOK_SENSITIVITY: f32 = 1.0;
+const MIN_LOOK_SENSITIVITY: f32 = 0.2;
+const MAX_LOOK_SENSITIVITY: f32 = 3.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
 const LOOK_SPEED_DEGREES: f32 = 12.0;
 // Rotation per unit of the game's look input, per 1/60 s of stick deflection.
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 15";
+const BUILD: &str = "build 16";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -81,6 +88,7 @@ const FOV_SPEED_DEGREES: f32 = 35.0;
 
 
 static NUMPAD_DELETE_PRESSED: AtomicBool = AtomicBool::new(false);
+static NUMPAD_ENTER_PRESSED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct CameraState {
@@ -94,6 +102,10 @@ struct CameraState {
     movement: MoveInput,
     speed: f32,
     previous_position: Vec3,
+    look_sensitivity: f32,
+    move_speed: f32,
+    menu_open: bool,
+    selected_setting: usize,
 }
 
 static CAMERA_STATE: Mutex<Option<CameraState>> = Mutex::new(None);
@@ -164,18 +176,18 @@ fn key_axis(positive: u32, negative: u32) -> f32 {
 
 /// Turns the game's look input (mouse or right stick) into (yaw, pitch) radians.
 /// It is relative movement, so cursor position and screen scaling do not matter.
-fn look_input_to_radians(x: f32, y: f32) -> (f32, f32) {
+fn look_input_to_radians(x: f32, y: f32, sensitivity: f32) -> (f32, f32) {
     let scale = |value: f32| {
         if !value.is_finite() {
             return 0.0;
         }
-        value.clamp(-MAX_LOOK_INPUT, MAX_LOOK_INPUT) * LOOK_DEGREES_PER_INPUT_UNIT.to_radians()
+        value.clamp(-MAX_LOOK_INPUT, MAX_LOOK_INPUT) * LOOK_DEGREES_PER_INPUT_UNIT.to_radians() * sensitivity
     };
     (scale(x), scale(y))
 }
 
-fn stick_to_radians((x, y): (f32, f32), delta_seconds: f32) -> (f32, f32) {
-    let (yaw, pitch) = look_input_to_radians(x, y);
+fn stick_to_radians((x, y): (f32, f32), delta_seconds: f32, sensitivity: f32) -> (f32, f32) {
+    let (yaw, pitch) = look_input_to_radians(x, y, sensitivity);
     let frames = delta_seconds * 60.0;
     (yaw * frames, pitch * frames)
 }
@@ -187,8 +199,8 @@ fn read_look_input() -> (f32, f32) {
     )
 }
 
-fn mouse_counts_to_radians(x: i32, y: i32) -> (f32, f32) {
-    (x as f32 * MOUSE_RADIANS_PER_COUNT, y as f32 * MOUSE_RADIANS_PER_COUNT)
+fn mouse_counts_to_radians(x: i32, y: i32, sensitivity: f32) -> (f32, f32) {
+    (x as f32 * MOUSE_RADIANS_PER_COUNT * sensitivity, y as f32 * MOUSE_RADIANS_PER_COUNT * sensitivity)
 }
 
 /// GTA VI 1.0.2.1 camera rotation natives exchange radians, not degrees.
@@ -340,6 +352,10 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         movement: MoveInput::default(),
         speed: BASE_SPEED,
         previous_position: world_position,
+        look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
+        move_speed: DEFAULT_MOVE_SPEED,
+        menu_open: false,
+        selected_setting: 0,
     });
 
     raw_mouse::set_capture_active(true);
@@ -379,9 +395,42 @@ unsafe extern "C" fn scarlett_key_handler(
     if num_delete && is_up_now == 0 && was_down_before == 0 {
         NUMPAD_DELETE_PRESSED.store(true, Ordering::Relaxed);
     }
+    // Num Enter is VK_RETURN with the keypad Enter scan code and extended flag.
+    if vk == VK_RETURN && scan_code == NUMPAD_ENTER_SCAN_CODE && is_extended != 0
+        && is_up_now == 0 && was_down_before == 0 {
+        NUMPAD_ENTER_PRESSED.store(true, Ordering::Relaxed);
+    }
 }
 fn numpad_delete_pressed() -> bool {
     NUMPAD_DELETE_PRESSED.swap(false, Ordering::Relaxed)
+}
+
+fn update_settings_menu(camera: &mut CameraState) {
+    if vicehook::key_pressed(VK_UP) || vicehook::key_pressed(VK_DOWN) {
+        camera.selected_setting = (camera.selected_setting + 1) % 2;
+    }
+    let increase = vicehook::key_pressed(VK_RIGHT);
+    let decrease = vicehook::key_pressed(VK_LEFT);
+    let direction = if increase { 1.0 } else if decrease { -1.0 } else { 0.0 };
+    match camera.selected_setting {
+        0 => camera.look_sensitivity = (camera.look_sensitivity + direction * 0.1)
+            .clamp(MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY),
+        _ => camera.move_speed = (camera.move_speed + direction)
+            .clamp(MIN_MOVE_SPEED, MAX_MOVE_SPEED),
+    }
+}
+
+fn draw_settings_menu(camera: &CameraState) {
+    vicehook::draw_text("SCARLETT  |  CAMERA SETTINGS", 0.055, 0.18, 0.48, 0xFFFFFFFF);
+    vicehook::draw_text("UP / DOWN: SELECT     LEFT / RIGHT: ADJUST", 0.055, 0.225, 0.30, 0xFFBFC8D8);
+    vicehook::draw_text("NUM ENTER: CLOSE MENU", 0.055, 0.26, 0.30, 0xFFBFC8D8);
+    let sensitivity_marker = if camera.selected_setting == 0 { ">" } else { " " };
+    let speed_marker = if camera.selected_setting == 1 { ">" } else { " " };
+    let sensitivity = format!("{sensitivity_marker} Look sensitivity   {:.1}x", camera.look_sensitivity);
+    let speed = format!("{speed_marker} Movement speed     {:.0}", camera.move_speed);
+    vicehook::draw_text(&sensitivity, 0.065, 0.32, 0.40, 0xFFFFFFFF);
+    vicehook::draw_text(&speed, 0.065, 0.37, 0.40, 0xFFFFFFFF);
+    vicehook::draw_text("SHIFT BOOST REMAINS 3x", 0.055, 0.43, 0.28, 0xFFBFC8D8);
 }
 
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
@@ -414,6 +463,21 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
+    if NUMPAD_ENTER_PRESSED.swap(false, Ordering::Relaxed) {
+        if let Some(camera) = state.as_mut() {
+            camera.menu_open = !camera.menu_open;
+            raw_mouse::take();
+        }
+    }
+    if let Some(camera) = state.as_mut() {
+        if camera.menu_open {
+            raw_mouse::take();
+            update_settings_menu(camera);
+            draw_settings_menu(camera);
+            return;
+        }
+    }
+
     raw_mouse::update_context();
 
     let Some(camera) = state.as_mut() else {
@@ -440,9 +504,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
     // The mouse is already a distance moved; a stick is a rate, so scale it by time.
     let (yaw_delta, pitch_delta) = if mouse_x != 0 || mouse_y != 0 {
-        mouse_counts_to_radians(mouse_x, mouse_y)
+        mouse_counts_to_radians(mouse_x, mouse_y, camera.look_sensitivity)
     } else {
-        stick_to_radians(read_look_input(), delta_seconds)
+        stick_to_radians(read_look_input(), delta_seconds, camera.look_sensitivity)
     };
     apply_look(target, yaw_delta, pitch_delta);
 
@@ -482,7 +546,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         right: glide(camera.movement.right, key_axis(VK_D, VK_A)),
         up: glide(camera.movement.up, key_axis(VK_SPACE, VK_CONTROL)),
     };
-    camera.speed = glide(camera.speed, BASE_SPEED * boost);
+    camera.speed = glide(camera.speed, camera.move_speed * boost);
     translate_local(&mut camera.pose, camera.movement, camera.speed, delta_seconds);
 
     let fov_step = FOV_SPEED_DEGREES * delta_seconds;
@@ -584,25 +648,25 @@ mod tests {
     use super::*;
     #[test]
     fn no_look_input_produces_no_rotation() {
-        assert_eq!(look_input_to_radians(0.0, 0.0), (0.0, 0.0));
+        assert_eq!(look_input_to_radians(0.0, 0.0, 1.0), (0.0, 0.0));
     }
     #[test]
     fn look_input_is_scaled_and_bad_values_are_bounded() {
-        let (x, y) = look_input_to_radians(1.0, -1000.0);
+        let (x, y) = look_input_to_radians(1.0, -1000.0, 1.0);
         assert!((x - LOOK_DEGREES_PER_INPUT_UNIT.to_radians()).abs() < 1e-6);
         assert!((y + MAX_LOOK_INPUT * LOOK_DEGREES_PER_INPUT_UNIT.to_radians()).abs() < 1e-6);
-        assert_eq!(look_input_to_radians(f32::NAN, f32::INFINITY), (0.0, 0.0));
+        assert_eq!(look_input_to_radians(f32::NAN, f32::INFINITY, 1.0), (0.0, 0.0));
     }
     #[test]
     fn mouse_counts_turn_in_the_direction_moved() {
-        let (x, y) = mouse_counts_to_radians(100, -100);
+        let (x, y) = mouse_counts_to_radians(100, -100, 1.0);
         assert!((x - 100.0 * MOUSE_RADIANS_PER_COUNT).abs() < 1e-6);
         assert!((y + 100.0 * MOUSE_RADIANS_PER_COUNT).abs() < 1e-6);
     }
     #[test]
     fn stick_turn_speed_does_not_depend_on_frame_rate() {
-        let at_30 = stick_to_radians((1.0, 0.0), 1.0 / 30.0).0;
-        let at_60 = stick_to_radians((1.0, 0.0), 1.0 / 60.0).0;
+        let at_30 = stick_to_radians((1.0, 0.0), 1.0 / 30.0, 1.0).0;
+        let at_60 = stick_to_radians((1.0, 0.0), 1.0 / 60.0, 1.0).0;
         assert!((at_30 - 2.0 * at_60).abs() < 1e-6);
     }
     #[test]
@@ -648,6 +712,8 @@ mod tests {
     #[test]
     fn numpad_decimal_is_the_toggle_key() {
         assert_eq!(VK_NUMPAD_DECIMAL,0x6E);
+        assert_eq!(VK_RETURN, 0x0D);
+        assert_eq!(NUMPAD_ENTER_SCAN_CODE, 0x1C);
         assert_eq!(NUMPAD_DELETE_SCAN_CODE,0x53);
     }
 }
