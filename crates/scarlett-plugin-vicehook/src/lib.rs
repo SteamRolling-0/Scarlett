@@ -474,18 +474,23 @@ fn append_edit_char(camera: &mut CameraState, character: u8) {
     camera.edit_len += 1;
 }
 
+fn parse_custom_setting_value(text: &str) -> Option<f32> {
+    let value = text.parse::<f32>().ok()?;
+    if !value.is_finite()
+        || !(MIN_TYPED_SETTING_VALUE..=MAX_TYPED_SETTING_VALUE).contains(&value)
+    {
+        return None;
+    }
+    Some(value)
+}
+
 fn commit_typed_value(camera: &mut CameraState) -> bool {
     let Ok(text) = core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]) else {
         return false;
     };
-    let Ok(value) = text.parse::<f32>() else {
+    let Some(value) = parse_custom_setting_value(text) else {
         return false;
     };
-    if !value.is_finite()
-        || !(MIN_TYPED_SETTING_VALUE..=MAX_TYPED_SETTING_VALUE).contains(&value)
-    {
-        return false;
-    }
     set_selected_setting_value(camera, value);
     camera.editing_value = false;
     camera.edit_len = 0;
@@ -518,10 +523,8 @@ fn update_settings_menu(camera: &mut CameraState) {
             append_edit_char(camera, b'.');
         }
 
-        if vicehook::key_pressed(VK_RETURN) {
-            if !commit_typed_value(camera) {
-                vicehook::notify("SCARLETT: enter a positive number up to 1000000");
-            }
+        if vicehook::key_pressed(VK_RETURN) && !commit_typed_value(camera) {
+            vicehook::notify("SCARLETT: enter a positive number up to 1000000");
         }
         return;
     }
@@ -914,10 +917,13 @@ mod tests {
         assert_eq!(slider_ratio(8.0, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY), 1.0);
     }
     #[test]
-    fn typed_value_range_allows_values_beyond_slider_limits() {
-        assert!(150.0 > MAX_MOVE_SPEED);
-        assert!(7.0 > MAX_LOOK_SENSITIVITY);
-        assert!(MAX_TYPED_SETTING_VALUE > MAX_MOVE_SPEED);
+    fn typed_values_can_exceed_slider_ranges() {
+        assert_eq!(parse_custom_setting_value("150"), Some(150.0));
+        assert_eq!(parse_custom_setting_value("7.5"), Some(7.5));
+        assert_eq!(parse_custom_setting_value("25"), Some(25.0));
+        assert_eq!(parse_custom_setting_value("0"), None);
+        assert_eq!(parse_custom_setting_value("NaN"), None);
+        assert_eq!(parse_custom_setting_value("inf"), None);
     }
     #[test]
     fn gameplay_controls_use_hashed_names() {
