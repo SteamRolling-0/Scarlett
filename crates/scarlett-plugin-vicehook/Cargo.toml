@@ -12,6 +12,3 @@ crate-type = ["cdylib"]
 vicehook = { git = "https://github.com/0x000NULL/vicehook", tag = "v0.29.2" }
 scarlett-core = { path = "../scarlett-core" }
 scarlett-camera = { path = "../scarlett-camera" }
-
-[profile.release]
-panic = "unwind"
