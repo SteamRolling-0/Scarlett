@@ -566,8 +566,8 @@ mod tests {
     #[test]
     fn mouse_counts_turn_in_the_direction_moved() {
         let (x, y) = mouse_counts_to_radians(100, -100);
-        assert!((x - 0.06).abs() < 1e-6);
-        assert!((y + 0.06).abs() < 1e-6);
+        assert!((x - 100.0 * MOUSE_RADIANS_PER_COUNT).abs() < 1e-6);
+        assert!((y + 100.0 * MOUSE_RADIANS_PER_COUNT).abs() < 1e-6);
     }
     #[test]
     fn gta_vi_camera_rotation_round_trips_in_radians() {
