@@ -12,7 +12,7 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 |---|---|
 | Num Delete | Enable or disable freecam |
 | Mouse movement / right stick | Look / rotate the detached camera |
-| R | Level the view |
+| R | Remove roll (tilt); keeps the view direction |
 | W / S | Forward / backward, staying level |
 | A / D | Strafe left / right |
 | Space / Ctrl | Move up / down |

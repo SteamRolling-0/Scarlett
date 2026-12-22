@@ -35,7 +35,7 @@ const LOOK_SPEED_DEGREES: f32 = 10.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 3";
+const BUILD: &str = "build 4";
 // Smoothing time constants in seconds: larger glides more, zero is instant.
 const LOOK_SMOOTHING: f32 = 0.08;
 const MOVE_SMOOTHING: f32 = 0.20;
@@ -366,9 +366,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         target.roll += roll_step;
     }
 
-    // R levels the view.
+    // R removes tilt only; the view direction stays where it is.
     if vicehook::key_down(VK_R) {
-        target.pitch = 0.0;
         target.roll = 0.0;
     }
 
