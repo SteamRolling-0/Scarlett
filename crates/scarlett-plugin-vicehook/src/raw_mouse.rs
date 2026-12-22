@@ -67,6 +67,7 @@ extern "system" {
     fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
     fn GetAncestor(window: *mut c_void, flags: u32) -> *mut c_void;
     fn GetClassNameW(window: *mut c_void, class_name: *mut u16, max_count: i32) -> i32;
+    fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
     fn GetRegisteredRawInputDevices(devices: *mut RawInputDevice, count: *mut u32, size: u32) -> u32;
     fn GetRawInputData(input: *mut c_void, command: u32, data: *mut c_void, size: *mut u32, header_size: u32) -> u32;
     fn GetWindowLongPtrW(window: *mut c_void, index: i32) -> isize;
@@ -162,7 +163,21 @@ pub fn start() -> bool {
         }
 
         if target.is_null() {
-            vicehook::log("SCARLETT: could not find GTA VI sgaWindowClass in the mouse Raw Input registration");
+            // Some games register Raw Input with a null target and receive it
+            // through their currently focused top-level window.
+            let class_name: Vec<u16> = "sgaWindowClass\0".encode_utf16().collect();
+            let candidate = FindWindowW(class_name.as_ptr(), core::ptr::null());
+            let mut pid = 0u32;
+            if !candidate.is_null()
+                && GetWindowThreadProcessId(candidate, &mut pid) != 0
+                && pid == GetCurrentProcessId()
+            {
+                target = candidate;
+            }
+        }
+
+        if target.is_null() {
+            vicehook::log("SCARLETT: GTA VI has no discoverable mouse Raw Input target window");
             return false;
         }
 
