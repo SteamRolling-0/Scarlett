@@ -5,7 +5,7 @@ use scarlett_camera::{translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
 use std::sync::Mutex;
 use std::time::Instant;
-use vicehook::natives::{CAM, ENTITY, PLAYER, STREAMING};
+use vicehook::natives::{CAM, ENTITY, PED, PLAYER, STREAMING};
 use vicehook::{sys, Entity, HMODULE, Vector3};
 
 const VK_SHIFT: u32 = 0x10;
@@ -102,6 +102,10 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     let player = PLAYER::PLAYER_PED_ID();
     if !player.valid() || !ENTITY::DOES_ENTITY_EXIST(player) {
         vicehook::notify("SCARLETT: player is not available");
+        return;
+    }
+    if PED::IS_PED_IN_ANY_VEHICLE(player, false, false, false) {
+        vicehook::notify("SCARLETT: exit your vehicle before enabling freecam");
         return;
     }
 
