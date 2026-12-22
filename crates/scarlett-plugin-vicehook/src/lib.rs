@@ -350,7 +350,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         fov_degrees,
         target_fov_degrees: fov_degrees,
         movement: MoveInput::default(),
-        speed: BASE_SPEED,
+        speed: DEFAULT_MOVE_SPEED,
         previous_position: world_position,
         look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
         move_speed: DEFAULT_MOVE_SPEED,
