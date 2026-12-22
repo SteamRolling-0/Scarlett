@@ -1,28 +1,22 @@
-//! Low-level Windows mouse capture for the detached camera.
+//! Read the game's own WM_INPUT stream without replacing its raw-input registration.
 //!
-//! Raw Input can be claimed or bypassed by compatibility layers. This path
-//! observes the system mouse stream, captures only while the game owns focus,
-//! and swallows movement so the cursor remains a stable relative-motion anchor.
+//! ViceHook loads plugins into the game process. The game already registers its
+//! mouse device; we locate that registration's target HWND and subclass its
+//! window procedure. This observes the same WM_INPUT packets the game receives,
+//! without taking ownership of the process-wide mouse registration.
 
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 
-const WH_MOUSE_LL: i32 = 14;
-const HC_ACTION: i32 = 0;
-const WM_MOUSEMOVE: u32 = 0x0200;
-const WM_LBUTTONDOWN: u32 = 0x0201;
-const WM_RBUTTONDOWN: u32 = 0x0204;
-const WM_MBUTTONDOWN: u32 = 0x0207;
-const WM_MOUSEWHEEL: u32 = 0x020A;
-const WM_XBUTTONDOWN: u32 = 0x020B;
-const WM_MOUSEHWHEEL: u32 = 0x020E;
-const WM_QUIT: u32 = 0x0012;
-const PM_NOREMOVE: u32 = 0;
-const LLMHF_INJECTED: u32 = 1;
-const LLMHF_LOWER_IL_INJECTED: u32 = 2;
-const MOUSE_TICK_TIMEOUT_MS: u64 = 500;
+const WM_INPUT: u32 = 0x00FF;
+const RID_INPUT: u32 = 0x1000_0003;
+const RIM_TYPEMOUSE: u32 = 0;
+const MOUSE_MOVE_ABSOLUTE: u16 = 1;
+const GWLP_WNDPROC: i32 = -4;
+const GA_ROOT: u32 = 2;
+const USAGE_PAGE_GENERIC: u16 = 1;
+const USAGE_MOUSE: u16 = 2;
+const MAX_CLASS_CHARS: usize = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -32,303 +26,279 @@ struct Point {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[repr(C)]
-struct LowLevelMouseData {
-    point: Point,
-    mouse_data: u32,
+#[derive(Clone, Copy)]
+struct RawInputDevice {
+    usage_page: u16,
+    usage: u16,
     flags: u32,
-    time: u32,
-    extra_info: usize,
+    target: *mut c_void,
 }
 
 #[repr(C)]
-struct Message {
-    window: *mut c_void,
-    message: u32,
+struct RawInputHeader {
+    kind: u32,
+    size: u32,
+    device: *mut c_void,
     w_param: usize,
-    l_param: isize,
-    time: u32,
-    point: Point,
-    private: u32,
 }
 
-type LowLevelMouseProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetCurrentProcessId() -> u32;
-    fn GetCurrentThreadId() -> u32;
-    fn GetTickCount64() -> u64;
+#[repr(C)]
+struct RawMouse {
+    flags: u16,
+    buttons: u32,
+    raw_buttons: u32,
+    last_x: i32,
+    last_y: i32,
+    extra: u32,
 }
+
+#[repr(C)]
+struct RawInput {
+    header: RawInputHeader,
+    mouse: RawMouse,
+}
+
+type WindowProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
 
 #[link(name = "user32")]
 extern "system" {
+    fn GetCurrentProcessId() -> u32;
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
+    fn GetAncestor(window: *mut c_void, flags: u32) -> *mut c_void;
     fn GetClassNameW(window: *mut c_void, class_name: *mut u16, max_count: i32) -> i32;
-    fn GetCursorPos(point: *mut Point) -> i32;
-    fn GetWindowRect(window: *mut c_void, rect: *mut Rect) -> i32;
-    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    fn SetWindowsHookExW(
-        hook_id: i32,
-        proc: Option<LowLevelMouseProc>,
-        module: *mut c_void,
-        thread_id: u32,
-    ) -> *mut c_void;
-    fn CallNextHookEx(hook: *mut c_void, code: i32, w_param: usize, l_param: isize) -> isize;
-    fn UnhookWindowsHookEx(hook: *mut c_void) -> i32;
-    fn PeekMessageW(message: *mut Message, window: *mut c_void, min: u32, max: u32, remove: u32) -> i32;
-    fn GetMessageW(message: *mut Message, window: *mut c_void, min: u32, max: u32) -> i32;
-    fn TranslateMessage(message: *const Message) -> i32;
-    fn DispatchMessageW(message: *const Message) -> isize;
-    fn PostThreadMessageW(thread_id: u32, message: u32, w_param: usize, l_param: isize) -> i32;
+    fn GetRegisteredRawInputDevices(devices: *mut RawInputDevice, count: *mut u32, size: u32) -> u32;
+    fn GetRawInputData(input: *mut c_void, command: u32, data: *mut c_void, size: *mut u32, header_size: u32) -> u32;
+    fn GetWindowLongPtrW(window: *mut c_void, index: i32) -> isize;
+    fn SetWindowLongPtrW(window: *mut c_void, index: i32, value: isize) -> isize;
+    fn CallWindowProcW(previous: Option<WindowProc>, window: *mut c_void, message: u32, w_param: usize, l_param: isize) -> isize;
 }
 
-static PLUGIN_MODULE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static HOOK_READY: AtomicBool = AtomicBool::new(false);
-static THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static RAW_READY: AtomicBool = AtomicBool::new(false);
 static GAME_FOREGROUND: AtomicBool = AtomicBool::new(false);
-
-static WINDOW_LEFT: AtomicI32 = AtomicI32::new(0);
-static WINDOW_TOP: AtomicI32 = AtomicI32::new(0);
-static WINDOW_RIGHT: AtomicI32 = AtomicI32::new(0);
-static WINDOW_BOTTOM: AtomicI32 = AtomicI32::new(0);
-static CURSOR_X: AtomicI32 = AtomicI32::new(0);
-static CURSOR_Y: AtomicI32 = AtomicI32::new(0);
+static GAME_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static PREVIOUS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 static DELTA_X: AtomicI32 = AtomicI32::new(0);
 static DELTA_Y: AtomicI32 = AtomicI32::new(0);
-static HOOK_MOVES: AtomicU32 = AtomicU32::new(0);
-static HOOK_CAPTURED: AtomicU32 = AtomicU32::new(0);
-static HOOK_BUTTONS: AtomicU32 = AtomicU32::new(0);
-static HOOK_INJECTED: AtomicU32 = AtomicU32::new(0);
-static HOOK_OUTSIDE: AtomicU32 = AtomicU32::new(0);
-static HOOK_OTHER: AtomicU32 = AtomicU32::new(0);
+static RAW_MESSAGES: AtomicU32 = AtomicU32::new(0);
+static RAW_ACCEPTED: AtomicU32 = AtomicU32::new(0);
+static RAW_READ_ERRORS: AtomicU32 = AtomicU32::new(0);
+static RAW_NON_MOUSE: AtomicU32 = AtomicU32::new(0);
+static RAW_ABSOLUTE: AtomicU32 = AtomicU32::new(0);
 
-static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+pub fn take() -> (i32, i32) {
+    (DELTA_X.swap(0, Ordering::Relaxed), DELTA_Y.swap(0, Ordering::Relaxed))
+}
 
-pub fn set_module(module: *mut c_void) {
-    PLUGIN_MODULE.store(module, Ordering::Relaxed);
+pub fn take_diagnostics() -> (u32, u32, u32, u32, u32) {
+    (
+        RAW_MESSAGES.swap(0, Ordering::Relaxed),
+        RAW_ACCEPTED.swap(0, Ordering::Relaxed),
+        RAW_READ_ERRORS.swap(0, Ordering::Relaxed),
+        RAW_NON_MOUSE.swap(0, Ordering::Relaxed),
+        RAW_ABSOLUTE.swap(0, Ordering::Relaxed),
+    )
 }
 
 pub fn is_game_foreground() -> bool {
     GAME_FOREGROUND.load(Ordering::Acquire)
 }
 
-pub fn take() -> (i32, i32) {
-    (DELTA_X.swap(0, Ordering::Relaxed), DELTA_Y.swap(0, Ordering::Relaxed))
-}
-
-/// Mouse hook counters since last report: moves, captured moves, buttons,
-/// injected moves, moves outside the focused game window and other messages.
-pub fn take_diagnostics() -> (u32, u32, u32, u32, u32, u32) {
-    (
-        HOOK_MOVES.swap(0, Ordering::Relaxed),
-        HOOK_CAPTURED.swap(0, Ordering::Relaxed),
-        HOOK_BUTTONS.swap(0, Ordering::Relaxed),
-        HOOK_INJECTED.swap(0, Ordering::Relaxed),
-        HOOK_OUTSIDE.swap(0, Ordering::Relaxed),
-        HOOK_OTHER.swap(0, Ordering::Relaxed),
-    )
-}
-
+/// Attach to the HWND that the game itself registered for mouse Raw Input.
 pub fn start() -> bool {
-    let mut slot = THREAD.lock().unwrap_or_else(|p| p.into_inner());
-    if slot.is_some() {
-        return HOOK_READY.load(Ordering::Acquire);
+    if RAW_READY.load(Ordering::Acquire) {
+        return true;
     }
 
-    let (ready, started) = std::sync::mpsc::channel();
-    let Ok(handle) = thread::Builder::new()
-        .name("ScarlettMouseHook".to_string())
-        .spawn(move || listen(ready))
-    else {
-        return false;
-    };
+    unsafe {
+        let mut count = 0u32;
+        let device_size = core::mem::size_of::<RawInputDevice>() as u32;
+        let queried = GetRegisteredRawInputDevices(core::ptr::null_mut(), &mut count, device_size);
+        if queried == u32::MAX || count == 0 || count > 64 {
+            vicehook::log("SCARLETT: game has no queryable Raw Input device registrations");
+            return false;
+        }
 
-    if started.recv() == Ok(true) {
-        take();
-        *slot = Some(handle);
+        let mut devices = vec![
+            RawInputDevice {
+                usage_page: 0,
+                usage: 0,
+                flags: 0,
+                target: core::ptr::null_mut(),
+            };
+            count as usize
+        ];
+        let received = GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, device_size);
+        if received == u32::MAX {
+            vicehook::log("SCARLETT: GetRegisteredRawInputDevices failed");
+            return false;
+        }
+
+        let mut target = core::ptr::null_mut();
+        for device in devices.iter().take(received as usize) {
+            if device.usage_page != USAGE_PAGE_GENERIC
+                || device.usage != USAGE_MOUSE
+                || device.target.is_null()
+            {
+                continue;
+            }
+
+            let mut pid = 0u32;
+            if GetWindowThreadProcessId(device.target, &mut pid) == 0 || pid != GetCurrentProcessId() {
+                continue;
+            }
+
+            let mut class_name = [0u16; MAX_CLASS_CHARS];
+            let len = GetClassNameW(device.target, class_name.as_mut_ptr(), class_name.len() as i32);
+            if len > 0
+                && String::from_utf16_lossy(&class_name[..len as usize])
+                    .eq_ignore_ascii_case("sgaWindowClass")
+            {
+                target = device.target;
+                break;
+            }
+        }
+
+        if target.is_null() {
+            vicehook::log("SCARLETT: could not find GTA VI sgaWindowClass in the mouse Raw Input registration");
+            return false;
+        }
+
+        let previous = GetWindowLongPtrW(target, GWLP_WNDPROC);
+        if previous == 0 {
+            vicehook::log("SCARLETT: could not read the GTA VI window procedure");
+            return false;
+        }
+
+        GAME_WINDOW.store(target, Ordering::Release);
+        PREVIOUS_WNDPROC.store(previous, Ordering::Release);
+        let installed = SetWindowLongPtrW(target, GWLP_WNDPROC, raw_window_proc as *const () as isize);
+        if installed == 0 {
+            GAME_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
+            PREVIOUS_WNDPROC.store(0, Ordering::Release);
+            vicehook::log("SCARLETT: could not subclass the GTA VI window procedure");
+            return false;
+        }
+
+        // Preserve the exact procedure returned by SetWindowLongPtr in case
+        // another layer changed the window proc between the read and write.
+        PREVIOUS_WNDPROC.store(installed, Ordering::Release);
+        RAW_READY.store(true, Ordering::Release);
+        vicehook::log("SCARLETT: attached to GTA VI window Raw Input procedure");
         true
-    } else {
-        let _ = handle.join();
-        false
     }
 }
 
 pub fn stop() {
     CAPTURE_ACTIVE.store(false, Ordering::Release);
     GAME_FOREGROUND.store(false, Ordering::Release);
-    let id = THREAD_ID.load(Ordering::Relaxed);
-    if id != 0 {
-        unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
+
+    unsafe {
+        let window = GAME_WINDOW.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let previous = PREVIOUS_WNDPROC.swap(0, Ordering::AcqRel);
+        if !window.is_null() && previous != 0 {
+            let current = GetWindowLongPtrW(window, GWLP_WNDPROC);
+            let ours = raw_window_proc as *const () as isize;
+            // Do not overwrite a different plugin's later subclass.
+            if current == ours {
+                SetWindowLongPtrW(window, GWLP_WNDPROC, previous);
+            }
+        }
     }
-    if let Some(handle) = THREAD.lock().unwrap_or_else(|p| p.into_inner()).take() {
-        let _ = handle.join();
-    }
-    HOOK_READY.store(false, Ordering::Release);
+
+    RAW_READY.store(false, Ordering::Release);
     take();
 }
 
 pub fn set_capture_active(active: bool) {
-    if !active {
-        CAPTURE_ACTIVE.store(false, Ordering::Release);
+    take();
+    CAPTURE_ACTIVE.store(active && RAW_READY.load(Ordering::Acquire), Ordering::Release);
+}
+
+/// Update the foreground gate. Input is only consumed while GTA's own window
+/// is foreground; the underlying game still receives every WM_INPUT message.
+pub fn update_context() {
+    let window = GAME_WINDOW.load(Ordering::Acquire);
+    if window.is_null() {
+        GAME_FOREGROUND.store(false, Ordering::Release);
         return;
     }
-    take();
-    LAST_TICK_MS.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-    CAPTURE_ACTIVE.store(HOOK_READY.load(Ordering::Acquire), Ordering::Release);
-}
-
-/// Refresh focus, window bounds and cursor anchor on the game script thread.
-/// The hook callback only reads cached atomics and never calls window APIs.
-pub fn update_context() {
-    LAST_TICK_MS.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
 
     unsafe {
-        let window = GetForegroundWindow();
-        let mut process_id = 0;
-        let has_owner = !window.is_null()
-            && GetWindowThreadProcessId(window, &mut process_id) != 0;
-        let same_process = has_owner && process_id == GetCurrentProcessId();
-
-        // VODKA may host this plugin in a different process from the actual
-        // GTA window. Accept the known GTA VI window class as well as a
-        // same-process window; requiring the plugin PID rejects real gameplay.
-        let mut class_name = [0u16; 128];
-        let class_len = if !window.is_null() {
-            GetClassNameW(window, class_name.as_mut_ptr(), class_name.len() as i32)
+        let foreground = GetForegroundWindow();
+        let root = if foreground.is_null() {
+            core::ptr::null_mut()
         } else {
-            0
+            GetAncestor(foreground, GA_ROOT)
         };
-        let gta_window = class_len > 0
-            && String::from_utf16_lossy(&class_name[..class_len as usize])
-                .eq_ignore_ascii_case("sgaWindowClass");
-
-        if !same_process && !gta_window {
-            GAME_FOREGROUND.store(false, Ordering::Release);
-            return;
-        }
-
-        let mut rect = Rect::default();
-        let mut cursor = Point::default();
-        if GetWindowRect(window, &mut rect) == 0 || GetCursorPos(&mut cursor) == 0 {
-            GAME_FOREGROUND.store(false, Ordering::Release);
-            return;
-        }
-
-        WINDOW_LEFT.store(rect.left, Ordering::Relaxed);
-        WINDOW_TOP.store(rect.top, Ordering::Relaxed);
-        WINDOW_RIGHT.store(rect.right, Ordering::Relaxed);
-        WINDOW_BOTTOM.store(rect.bottom, Ordering::Relaxed);
-        CURSOR_X.store(cursor.x, Ordering::Relaxed);
-        CURSOR_Y.store(cursor.y, Ordering::Relaxed);
-        GAME_FOREGROUND.store(rect.right > rect.left && rect.bottom > rect.top, Ordering::Release);
+        let foreground_root = if root.is_null() { foreground } else { root };
+        GAME_FOREGROUND.store(foreground_root == window, Ordering::Release);
     }
-}
-
-fn point_inside_game(point: Point) -> bool {
-    point.x >= WINDOW_LEFT.load(Ordering::Relaxed)
-        && point.x < WINDOW_RIGHT.load(Ordering::Relaxed)
-        && point.y >= WINDOW_TOP.load(Ordering::Relaxed)
-        && point.y < WINDOW_BOTTOM.load(Ordering::Relaxed)
 }
 
 fn add_delta(dx: i32, dy: i32) {
-    let _ = DELTA_X.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = DELTA_X.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(dx).clamp(-4096, 4096))
     });
-    let _ = DELTA_Y.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = DELTA_Y.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(dy).clamp(-4096, 4096))
     });
 }
 
-fn is_mouse_press_or_wheel(message: u32) -> bool {
-    matches!(
-        message,
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-            | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
-    )
-}
+unsafe fn read_raw_input(handle: *mut c_void) {
+    RAW_MESSAGES.fetch_add(1, Ordering::Relaxed);
 
-unsafe extern "system" fn mouse_hook_proc(code: i32, w_param: usize, l_param: isize) -> isize {
-    let message = w_param as u32;
-    if code == HC_ACTION
-        && CAPTURE_ACTIVE.load(Ordering::Acquire)
-        && GAME_FOREGROUND.load(Ordering::Acquire)
-        && unsafe { GetTickCount64() }.saturating_sub(LAST_TICK_MS.load(Ordering::Relaxed))
-            < MOUSE_TICK_TIMEOUT_MS
-        && (message == WM_MOUSEMOVE || is_mouse_press_or_wheel(message))
+    if !CAPTURE_ACTIVE.load(Ordering::Acquire)
+        || !GAME_FOREGROUND.load(Ordering::Acquire)
     {
-        let event = unsafe { &*(l_param as *const LowLevelMouseData) };
-        if point_inside_game(event.point) {
-            if message == WM_MOUSEMOVE {
-                HOOK_MOVES.fetch_add(1, Ordering::Relaxed);
-                if event.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 {
-                    HOOK_INJECTED.fetch_add(1, Ordering::Relaxed);
-                }
-
-                // The movement event is swallowed, so Windows leaves the cursor
-                // at the cached anchor. Every event reports anchor-to-event motion,
-                // not the derivative of the previous event's speed.
-                let dx = event.point.x.saturating_sub(CURSOR_X.load(Ordering::Relaxed));
-                let dy = event.point.y.saturating_sub(CURSOR_Y.load(Ordering::Relaxed));
-                add_delta(dx, dy);
-                HOOK_CAPTURED.fetch_add(1, Ordering::Relaxed);
-            } else {
-                HOOK_BUTTONS.fetch_add(1, Ordering::Relaxed);
-            }
-            return 1;
-        }
-        if message == WM_MOUSEMOVE {
-            HOOK_OUTSIDE.fetch_add(1, Ordering::Relaxed);
-        }
-    } else if code == HC_ACTION && CAPTURE_ACTIVE.load(Ordering::Relaxed) {
-        HOOK_OTHER.fetch_add(1, Ordering::Relaxed);
+        return;
     }
 
-    unsafe { CallNextHookEx(core::ptr::null_mut(), code, w_param, l_param) }
+    let mut input: RawInput = core::mem::zeroed();
+    let mut size = core::mem::size_of::<RawInput>() as u32;
+    let copied = GetRawInputData(
+        handle,
+        RID_INPUT,
+        (&mut input as *mut RawInput).cast(),
+        &mut size,
+        core::mem::size_of::<RawInputHeader>() as u32,
+    );
+
+    if copied == u32::MAX || copied < core::mem::size_of::<RawInputHeader>() as u32 {
+        RAW_READ_ERRORS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if input.header.kind != RIM_TYPEMOUSE {
+        RAW_NON_MOUSE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if input.mouse.flags & MOUSE_MOVE_ABSOLUTE != 0 {
+        RAW_ABSOLUTE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    add_delta(input.mouse.last_x, input.mouse.last_y);
+    RAW_ACCEPTED.fetch_add(1, Ordering::Relaxed);
 }
 
-fn listen(ready: std::sync::mpsc::Sender<bool>) {
-    unsafe {
-        let mut message: Message = core::mem::zeroed();
-        SetThreadDpiAwarenessContext(-4);
-        PeekMessageW(&mut message, core::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-        THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);
+unsafe extern "system" fn raw_window_proc(
+    window: *mut c_void,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    if message == WM_INPUT {
+        unsafe { read_raw_input(l_param as *mut c_void) };
+    }
 
-        let module = PLUGIN_MODULE.load(Ordering::Relaxed);
-        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), module, 0);
-        if hook.is_null() {
-            THREAD_ID.store(0, Ordering::Relaxed);
-            HOOK_READY.store(false, Ordering::Release);
-            let _ = ready.send(false);
-            return;
-        }
-
-        HOOK_READY.store(true, Ordering::Release);
-        let _ = ready.send(true);
-        vicehook::log("SCARLETT: low-level mouse capture ready");
-
-        while GetMessageW(&mut message, core::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-
-        CAPTURE_ACTIVE.store(false, Ordering::Release);
-        UnhookWindowsHookEx(hook);
-        HOOK_READY.store(false, Ordering::Release);
-        THREAD_ID.store(0, Ordering::Relaxed);
+    let previous = PREVIOUS_WNDPROC.load(Ordering::Acquire);
+    if previous != 0 {
+        let proc: WindowProc = unsafe { core::mem::transmute(previous) };
+        unsafe { CallWindowProcW(Some(proc), window, message, w_param, l_param) }
+    } else {
+        unsafe { 0 }
     }
 }
 
@@ -337,22 +307,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mouse_press_filter_excludes_release_events() {
-        assert!(is_mouse_press_or_wheel(WM_LBUTTONDOWN));
-        assert!(is_mouse_press_or_wheel(WM_MOUSEWHEEL));
-        assert!(!is_mouse_press_or_wheel(0x0202));
-        assert!(!is_mouse_press_or_wheel(0x0205));
+    fn mouse_delta_accumulates_and_clamps() {
+        DELTA_X.store(0, Ordering::Relaxed);
+        DELTA_Y.store(0, Ordering::Relaxed);
+        add_delta(100, -50);
+        assert_eq!(take(), (100, -50));
+        add_delta(10_000, -10_000);
+        assert_eq!(take(), (4096, -4096));
     }
 
     #[test]
-    fn movement_from_anchor_is_stable_for_each_event() {
-        let anchor = Point { x: 960, y: 540 };
-        for _ in 0..3 {
-            let event = Point { x: 970, y: 535 };
-            assert_eq!(
-                (event.x.saturating_sub(anchor.x), event.y.saturating_sub(anchor.y)),
-                (10, -5)
-            );
-        }
+    fn raw_mouse_layout_matches_windows_x64_layout() {
+        assert_eq!(core::mem::size_of::<RawMouse>(), 24);
+        assert_eq!(core::mem::size_of::<RawInputHeader>(), 24);
+        assert_eq!(core::mem::size_of::<RawInput>(), 48);
     }
 }
