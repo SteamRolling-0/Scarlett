@@ -17,7 +17,7 @@ SCARLETT is a Rust-first project for exploring and photographing the GTA VI worl
 ## First freecam proof of concept
 
 - Num Delete toggles the detached camera.
-- Mouse movement rotates the camera using the game's own look input; R removes roll.
+- Mouse movement rotates the camera through Windows Raw Input; R removes roll.
 - WASD moves; Space/Ctrl ascends and descends.
 - Arrow keys provide slower camera rotation; Q/E roll.
 - Z/C adjusts FOV; Left Shift boosts movement speed.

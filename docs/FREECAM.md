@@ -25,7 +25,7 @@ On ViceHook 0.29.2 the navigation-cluster Delete key also toggles freecam, becau
 
 **Num Delete** means the decimal/delete key on the numeric keypad. It is recognized both with Num Lock on (VK_DECIMAL) and Num Lock off (the non-extended keypad Delete scan code).
 
-Look input is read from the game's own INPUT_LOOK_LR and INPUT_LOOK_UD controls, so mouse movement does not depend on cursor position. This has not yet been verified in a live GTA VI session. Look input totals are written to ViceHook.log every two seconds.
+The mouse is read through Windows Raw Input, so it does not depend on cursor position. SCARLETT borrows the process's raw mouse registration while freecam is active and restores the previous one on exit. The game's INPUT_LOOK_LR and INPUT_LOOK_UD controls are used when the mouse is still. Mouse sensitivity is 0.0006 radians per count. Input totals are written to ViceHook.log every two seconds. This has not yet been verified in a live GTA VI session.
 
 While freecam is active, SCARLETT blocks ViceHook's keyboard, mouse-click and pad-navigation paths every frame. It disables the hashed GTA VI movement, attack, aim, reload, enter/exit and vehicle-control actions, calls the verified PLAYER::SET_PLAYER_CONTROL(false) native every frame, and retains PLAYER::DISABLE_PLAYER_FIRING as a second firing guard. The control-action list uses GTA VI control-name hashes rather than numeric indices. SCARLETT's own keyboard-handler state remains available for freecam movement and camera controls.
 

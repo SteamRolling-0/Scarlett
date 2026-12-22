@@ -1,6 +1,8 @@
 //! Initial detached-camera implementation for the ViceHook host.
 //! All native calls are made on ViceHook's game script fiber.
 
+mod raw_mouse;
+
 use scarlett_camera::{smooth_toward, translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
@@ -35,7 +37,9 @@ const LOOK_SPEED_DEGREES: f32 = 10.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 4";
+const BUILD: &str = "build 5";
+// Rotation per mouse count. Lower is less sensitive.
+const MOUSE_RADIANS_PER_COUNT: f32 = 0.0006;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
 const LOOK_SMOOTHING: f32 = 0.08;
 const MOVE_SMOOTHING: f32 = 0.20;
@@ -75,8 +79,9 @@ struct CameraState {
     movement: MoveInput,
     speed: f32,
     log_timer: f32,
-    // Summed look input since the last log line.
+    // Summed input since the last log line.
     look_total: (f32, f32),
+    mouse_total: (i32, i32),
     previous_position: Vec3,
 }
 
@@ -155,6 +160,10 @@ fn read_look_input() -> (f32, f32) {
     )
 }
 
+fn mouse_counts_to_radians(x: i32, y: i32) -> (f32, f32) {
+    (x as f32 * MOUSE_RADIANS_PER_COUNT, y as f32 * MOUSE_RADIANS_PER_COUNT)
+}
+
 fn apply_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: f32) {
     if yaw_delta.is_finite() {
         orientation.yaw -= yaw_delta;
@@ -165,6 +174,7 @@ fn apply_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: f32) {
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
+    raw_mouse::stop();
     let Some(camera) = state.take() else {
         return;
     };
@@ -234,6 +244,11 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         vertical_fov_radians: fov_degrees.to_radians(),
     };
 
+    if !raw_mouse::start() {
+        vicehook::log("SCARLETT: Windows refused raw mouse input");
+        vicehook::notify("SCARLETT: mouse unavailable, use the arrow keys");
+    }
+
     CAM::SET_CAM_ACTIVE(camera, true);
     CAM::RENDER_SCRIPT_CAMS(true, true, 250, true, false, 0);
     ENTITY::FREEZE_ENTITY_POSITION(player, true);
@@ -250,6 +265,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         speed: BASE_SPEED,
         log_timer: 0.0,
         look_total: (0.0, 0.0),
+        mouse_total: (0, 0),
         previous_position: world_position,
     });
 
@@ -333,10 +349,16 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     camera.log_timer += delta_seconds;
     camera.look_total.0 += look_x;
     camera.look_total.1 += look_y;
+    let (mouse_x, mouse_y) = raw_mouse::take();
+    camera.mouse_total.0 += mouse_x;
+    camera.mouse_total.1 += mouse_y;
     if camera.log_timer >= LOOK_LOG_INTERVAL_SECONDS {
         let (x, y) = std::mem::take(&mut camera.look_total);
         camera.log_timer = 0.0;
-        vicehook::log(&format!("SCARLETT: {BUILD} look input x={x:.3} y={y:.3}"));
+        let (mx, my) = std::mem::take(&mut camera.mouse_total);
+        vicehook::log(&format!(
+            "SCARLETT: {BUILD} mouse x={mx} y={my}, game look x={x:.3} y={y:.3}"
+        ));
     }
 
     // Input changes the targets; the rendered pose eases toward them below.
@@ -355,7 +377,12 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         target.yaw -= look_step;
     }
 
-    let (yaw_delta, pitch_delta) = look_input_to_radians(look_x, look_y);
+    // The mouse comes from Raw Input; the game's look input covers a right stick.
+    let (yaw_delta, pitch_delta) = if mouse_x != 0 || mouse_y != 0 {
+        mouse_counts_to_radians(mouse_x, mouse_y)
+    } else {
+        look_input_to_radians(look_x, look_y)
+    };
     apply_look(target, yaw_delta, pitch_delta);
 
     let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds;
@@ -499,6 +526,12 @@ mod tests {
         assert!((x - LOOK_DEGREES_PER_INPUT_UNIT.to_radians()).abs() < 1e-6);
         assert!((y + MAX_LOOK_INPUT * LOOK_DEGREES_PER_INPUT_UNIT.to_radians()).abs() < 1e-6);
         assert_eq!(look_input_to_radians(f32::NAN, f32::INFINITY), (0.0, 0.0));
+    }
+    #[test]
+    fn mouse_counts_turn_in_the_direction_moved() {
+        let (x, y) = mouse_counts_to_radians(100, -100);
+        assert!((x - 0.06).abs() < 1e-6);
+        assert!((y + 0.06).abs() < 1e-6);
     }
     #[test]
     fn freecam_blocks_keyboard_and_pad_navigation() {
