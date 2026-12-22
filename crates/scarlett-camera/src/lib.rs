@@ -32,7 +32,7 @@ pub fn translate_local(pose: &mut CameraPose, input: MoveInput, speed: f32, delt
 
     let mut dx = forward.x * input.forward + right.x * input.right;
     let mut dy = forward.y * input.forward + right.y * input.right;
-    let mut dz = input.up;
+    let mut dz = forward.z * input.forward + input.up;
 
     // Prevent diagonal movement from being faster than movement on one axis.
     let magnitude = (dx * dx + dy * dy + dz * dz).sqrt();
