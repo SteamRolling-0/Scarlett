@@ -420,14 +420,6 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
-    // Read the game's configured look axes before disabling them. This keeps
-    // the user's mouse sensitivity/input path while preventing the gameplay
-    // camera from moving underneath SCARLETT's scripted camera.
-    let mouse_look_x = PAD::GET_CONTROL_NORMAL(0, LOOK_LR_CONTROL);
-    let mouse_look_y = PAD::GET_CONTROL_NORMAL(0, LOOK_UD_CONTROL);
-    PAD::DISABLE_CONTROL_ACTION(0, LOOK_LR_CONTROL, true);
-    PAD::DISABLE_CONTROL_ACTION(0, LOOK_UD_CONTROL, true);
-
     // Sample mouse input before disabling gameplay actions below.
     let mouse_delta = if toggle_off {
         (0.0, 0.0)
