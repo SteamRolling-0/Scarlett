@@ -2,7 +2,7 @@
 
 ## Status
 
-The ViceHook Rust plugin compiles in Windows CI, and the shared movement/protocol tests pass. It has **not yet been loaded in GTA VI**. Treat this as an experimental proof of concept, not a supported release.
+The ViceHook Rust plugin compiles in Windows CI, and the shared movement/protocol tests pass. It has **not yet been proven stable in every GTA VI runtime/session**. Treat this as an experimental proof of concept, not a supported release.
 
 The first test is deliberately on-foot only. Exit any vehicle before toggling freecam.
 
@@ -11,13 +11,16 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 | Input | Action |
 |---|---|
 | F7 | Enable or disable freecam |
+| Mouse movement | Look / rotate the detached camera |
 | W / S | Forward / backward |
 | A / D | Strafe left / right |
 | Space / Ctrl | Move up / down |
-| Arrow keys | Look / rotate |
+| Arrow keys | Keyboard look fallback |
 | Q / E | Roll |
 | Z / C | Decrease / increase FOV |
 | Left Shift | 3x movement speed |
+
+Mouse-look reads the game's LOOK_LR and LOOK_UD control axes, then disables those same gameplay look actions for the frame. This prevents the original gameplay camera from competing with the detached camera while retaining the game's configured input path. Arrow keys remain available as a fallback.
 
 Base movement speed is 14 game-world units per second. The current movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
 
@@ -41,7 +44,7 @@ It copies the built plugin to dist/Scarlett.asi. Install it using the plugin loc
 3. Start in free roam on foot, away from cutscenes and scripted camera sequences.
 4. Load Scarlett.asi through ViceHook and confirm the SCARLETT ready notification.
 5. Press F7. Wait briefly for the scripted camera and world streaming to settle.
-6. Test forward/back, strafe, vertical movement, look, roll and FOV.
+6. Test mouse look, keyboard movement, vertical movement, roll and FOV.
 7. Press F7 again and confirm the gameplay camera returns and the player is unfrozen.
 8. Test plugin reload and confirm the unload handler restores the camera state.
 
@@ -53,5 +56,6 @@ If the screen remains black, the camera is not restored, or the player stays fro
 - VISE, modsdk and other runtime adapters are not implemented.
 - Vehicle freecam is deliberately not enabled in this first test.
 - The current implementation takes ownership of streaming focus while active and clears it on exit; it does not yet snapshot another plugin's previous focus target.
+- Mouse-look now uses the game's control axes, but requires in-game verification for sensitivity and behavior across runtimes.
 - The desktop studio, screenshot management, bookmarks, camera paths, time and weather controls are not implemented.
 - In-game behavior, native semantics and cleanup still require real-session validation.
