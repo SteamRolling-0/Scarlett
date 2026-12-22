@@ -237,9 +237,6 @@ pub fn start() -> bool {
                     }
                 }
             }
-        } else {
-            KEYBOARD_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
-            PREVIOUS_KEYBOARD_WNDPROC.store(0, Ordering::Release);
         }
 
         RAW_READY.store(true, Ordering::Release);
