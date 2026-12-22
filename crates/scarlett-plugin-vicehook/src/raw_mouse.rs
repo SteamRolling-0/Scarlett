@@ -254,6 +254,10 @@ fn listen(ready: mpsc::Sender<bool>) {
     let previous = previous_mouse_registration();
     let ours = Device { usage_page: USAGE_PAGE_GENERIC, usage: USAGE_MOUSE, flags: RIDEV_INPUTSINK, target: window };
     if !register(&ours) {
+        let previous_proc = PREVIOUS_WNDPROC.swap(0, Ordering::Relaxed);
+        if previous_proc != 0 {
+            unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, previous_proc) };
+        }
         unsafe { DestroyWindow(window) };
         let _ = ready.send(false);
         return;
