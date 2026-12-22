@@ -1,0 +1,15 @@
+[package]
+name = "scarlett-plugin-vicehook"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+vicehook = { git = "https://github.com/0x000NULL/vicehook", tag = "v0.28.1" }
+
+[profile.release]
+panic = "unwind"
