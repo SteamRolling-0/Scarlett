@@ -8,6 +8,7 @@
 use core::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 
+const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_INPUT: u32 = 0x00FF;
 const RID_INPUT: u32 = 0x1000_0003;
 const RIM_TYPEMOUSE: u32 = 0;
@@ -76,6 +77,9 @@ static RAW_READY: AtomicBool = AtomicBool::new(false);
 static GAME_FOREGROUND: AtomicBool = AtomicBool::new(false);
 static GAME_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static PREVIOUS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static LEGACY_FALLBACK: AtomicBool = AtomicBool::new(false);
+static LAST_LEGACY_X: AtomicI32 = AtomicI32::new(i32::MIN);
+static LAST_LEGACY_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 
 static DELTA_X: AtomicI32 = AtomicI32::new(0);
 static DELTA_Y: AtomicI32 = AtomicI32::new(0);
@@ -84,18 +88,20 @@ static RAW_ACCEPTED: AtomicU32 = AtomicU32::new(0);
 static RAW_READ_ERRORS: AtomicU32 = AtomicU32::new(0);
 static RAW_NON_MOUSE: AtomicU32 = AtomicU32::new(0);
 static RAW_ABSOLUTE: AtomicU32 = AtomicU32::new(0);
+static LEGACY_MOVES: AtomicU32 = AtomicU32::new(0);
 
 pub fn take() -> (i32, i32) {
     (DELTA_X.swap(0, Ordering::Relaxed), DELTA_Y.swap(0, Ordering::Relaxed))
 }
 
-pub fn take_diagnostics() -> (u32, u32, u32, u32, u32) {
+pub fn take_diagnostics() -> (u32, u32, u32, u32, u32, u32) {
     (
         RAW_MESSAGES.swap(0, Ordering::Relaxed),
         RAW_ACCEPTED.swap(0, Ordering::Relaxed),
         RAW_READ_ERRORS.swap(0, Ordering::Relaxed),
         RAW_NON_MOUSE.swap(0, Ordering::Relaxed),
         RAW_ABSOLUTE.swap(0, Ordering::Relaxed),
+        LEGACY_MOVES.swap(0, Ordering::Relaxed),
     )
 }
 
@@ -110,58 +116,64 @@ pub fn start() -> bool {
     }
 
     unsafe {
+        let mut target = core::ptr::null_mut();
+        let mut has_mouse_registration = false;
         let mut count = 0u32;
         let device_size = core::mem::size_of::<RawInputDevice>() as u32;
         let queried = GetRegisteredRawInputDevices(core::ptr::null_mut(), &mut count, device_size);
-        if queried == u32::MAX || count == 0 || count > 64 {
-            vicehook::log("SCARLETT: game has no queryable Raw Input device registrations");
-            return false;
-        }
 
-        let mut devices = vec![
-            RawInputDevice {
-                usage_page: 0,
-                usage: 0,
-                flags: 0,
-                target: core::ptr::null_mut(),
-            };
-            count as usize
-        ];
-        let received = GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, device_size);
-        if received == u32::MAX {
-            vicehook::log("SCARLETT: GetRegisteredRawInputDevices failed");
-            return false;
-        }
+        // Inspect the existing registration if available, but never replace it.
+        if queried != u32::MAX && count > 0 && count <= 64 {
+            let mut devices = vec![
+                RawInputDevice {
+                    usage_page: 0,
+                    usage: 0,
+                    flags: 0,
+                    target: core::ptr::null_mut(),
+                };
+                count as usize
+            ];
+            let received = GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, device_size);
+            if received != u32::MAX {
+                for device in devices.iter().take(received as usize) {
+                    if device.usage_page != USAGE_PAGE_GENERIC || device.usage != USAGE_MOUSE {
+                        continue;
+                    }
+                    has_mouse_registration = true;
+                    if device.target.is_null() {
+                        continue;
+                    }
 
-        let mut target = core::ptr::null_mut();
-        for device in devices.iter().take(received as usize) {
-            if device.usage_page != USAGE_PAGE_GENERIC
-                || device.usage != USAGE_MOUSE
-                || device.target.is_null()
-            {
-                continue;
-            }
-
-            let mut pid = 0u32;
-            if GetWindowThreadProcessId(device.target, &mut pid) == 0 || pid != GetCurrentProcessId() {
-                continue;
-            }
-
-            let mut class_name = [0u16; MAX_CLASS_CHARS];
-            let len = GetClassNameW(device.target, class_name.as_mut_ptr(), class_name.len() as i32);
-            if len > 0
-                && String::from_utf16_lossy(&class_name[..len as usize])
-                    .eq_ignore_ascii_case("sgaWindowClass")
-            {
-                target = device.target;
-                break;
+                    let mut pid = 0u32;
+                    if GetWindowThreadProcessId(device.target, &mut pid) != 0
+                        && pid == GetCurrentProcessId()
+                    {
+                        let mut class_name = [0u16; MAX_CLASS_CHARS];
+                        let len = GetClassNameW(
+                            device.target,
+                            class_name.as_mut_ptr(),
+                            class_name.len() as i32,
+                        );
+                        if len > 0
+                            && String::from_utf16_lossy(&class_name[..len as usize])
+                                .eq_ignore_ascii_case("sgaWindowClass")
+                        {
+                            target = device.target;
+                            break;
+                        }
+                    }
+                }
             }
         }
 
         if target.is_null() {
-            // Some games register Raw Input with a null target and receive it
-            // through their currently focused top-level window.
-            let class_name: Vec<u16> = "sgaWindowClass\0".encode_utf16().collect();
+            // A null registration target routes WM_INPUT to the focused window.
+            // If no mouse Raw Input registration exists, WM_MOUSEMOVE is the
+            // fallback for compatibility paths that still emit legacy messages.
+            let class_name: Vec<u16> = "sgaWindowClass"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let candidate = FindWindowW(class_name.as_ptr(), core::ptr::null());
             let mut pid = 0u32;
             if !candidate.is_null()
@@ -170,10 +182,13 @@ pub fn start() -> bool {
             {
                 target = candidate;
             }
+            LEGACY_FALLBACK.store(!has_mouse_registration, Ordering::Release);
+        } else {
+            LEGACY_FALLBACK.store(false, Ordering::Release);
         }
 
         if target.is_null() {
-            vicehook::log("SCARLETT: GTA VI has no discoverable mouse Raw Input target window");
+            vicehook::log("SCARLETT: GTA VI game window could not be found for mouse input capture");
             return false;
         }
 
@@ -225,6 +240,8 @@ pub fn stop() {
 
 pub fn set_capture_active(active: bool) {
     take();
+    LAST_LEGACY_X.store(i32::MIN, Ordering::Relaxed);
+    LAST_LEGACY_Y.store(i32::MIN, Ordering::Relaxed);
     CAPTURE_ACTIVE.store(active && RAW_READY.load(Ordering::Acquire), Ordering::Release);
 }
 
@@ -302,6 +319,20 @@ unsafe extern "system" fn raw_window_proc(
 ) -> isize {
     if message == WM_INPUT {
         unsafe { read_raw_input(l_param as *mut c_void) };
+    } else if message == WM_MOUSEMOVE
+        && LEGACY_FALLBACK.load(Ordering::Acquire)
+        && CAPTURE_ACTIVE.load(Ordering::Acquire)
+        && GAME_FOREGROUND.load(Ordering::Acquire)
+    {
+        let packed = l_param as u32;
+        let x = (packed as u16 as i16) as i32;
+        let y = ((packed >> 16) as u16 as i16) as i32;
+        let previous_x = LAST_LEGACY_X.swap(x, Ordering::Relaxed);
+        let previous_y = LAST_LEGACY_Y.swap(y, Ordering::Relaxed);
+        if previous_x != i32::MIN && previous_y != i32::MIN {
+            add_delta(x - previous_x, y - previous_y);
+        }
+        LEGACY_MOVES.fetch_add(1, Ordering::Relaxed);
     }
 
     let previous = PREVIOUS_WNDPROC.load(Ordering::Acquire);
