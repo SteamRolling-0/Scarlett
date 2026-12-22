@@ -258,10 +258,10 @@ fn refresh_mouse_context() {
 fn add_mouse_delta(dx: i32, dy: i32) {
     // Bound the accumulator as well as the per-frame read. A stalled game tick
     // must not overflow the counters or produce a huge camera jump on resume.
-    let _ = MOUSE_DELTA_X.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = MOUSE_DELTA_X.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(dx).clamp(-4096, 4096))
     });
-    let _ = MOUSE_DELTA_Y.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = MOUSE_DELTA_Y.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(dy).clamp(-4096, 4096))
     });
 }
