@@ -37,7 +37,7 @@ const LOOK_SPEED_DEGREES: f32 = 10.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 6";
+const BUILD: &str = "build 7";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0006;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
