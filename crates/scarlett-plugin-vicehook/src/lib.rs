@@ -60,7 +60,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 22";
+const BUILD: &str = "build 23";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -119,6 +119,7 @@ struct CameraState {
     move_speed: f32,
     boost_multiplier: f32,
     menu_open: bool,
+    menu_fade: f32,
     selected_setting: usize,
     editing_value: bool,
     edit_buffer: [u8; 16],
@@ -373,6 +374,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         move_speed: DEFAULT_MOVE_SPEED,
         boost_multiplier: DEFAULT_BOOST_MULTIPLIER,
         menu_open: false,
+        menu_fade: 0.0,
         selected_setting: 0,
         editing_value: false,
         edit_buffer: [0; 16],
@@ -599,7 +601,7 @@ fn draw_settings_menu(camera: &CameraState) {
             .editing_value
             .then(|| core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("")),
     };
-    menu_ui::draw(&menu, raw_mouse::window_aspect());
+    menu_ui::draw(&menu, raw_mouse::window_aspect(), camera.menu_fade);
 }
 
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
@@ -649,11 +651,16 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         }
     }
     if let Some(camera) = state.as_mut() {
+        camera.menu_fade = menu_ui::step_fade(camera.menu_fade, camera.menu_open, delta_seconds);
         if camera.menu_open {
             raw_mouse::take();
             update_settings_menu(camera);
             draw_settings_menu(camera);
             return;
+        }
+        // Keep drawing while it fades out; the camera is already back in control.
+        if camera.menu_fade > 0.0 {
+            draw_settings_menu(camera);
         }
     }
 

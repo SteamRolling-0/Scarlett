@@ -8,6 +8,9 @@ use std::ffi::CString;
 use vicehook::sys;
 
 const MARGIN: f32 = 0.035;
+/// Overall size of the panel; the layout below is drawn at 1.0.
+const SCALE: f32 = 0.82;
+const FADE_SECONDS: f32 = 0.18;
 const WIDTH: f32 = 0.430;
 const HEIGHT: f32 = 0.500;
 const PADDING: f32 = 0.028;
@@ -203,14 +206,54 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     canvas.shapes
 }
 
-pub fn draw(menu: &Menu, aspect: f32) {
+/// Moves the fade (0 hidden, 1 fully shown) towards open or closed.
+pub fn step_fade(fade: f32, open: bool, delta_seconds: f32) -> f32 {
+    let step = delta_seconds.max(0.0) / FADE_SECONDS;
+    (if open { fade + step } else { fade - step }).clamp(0.0, 1.0)
+}
+
+fn faded(rgba: u32, opacity: f32) -> u32 {
+    let alpha = ((rgba & 0xFF) as f32 * opacity).round() as u32;
+    (rgba & 0xFFFF_FF00) | alpha.min(0xFF)
+}
+
+/// Shrinks the panel towards its top left corner and applies the fade.
+fn finish(shapes: &mut [Shape], aspect: f32, fade: f32) {
+    // Ease in and out, so the fade does not start or stop abruptly.
+    let opacity = fade * fade * (3.0 - 2.0 * fade);
+    let (left, top) = (MARGIN / aspect, MARGIN);
+    for shape in shapes {
+        match shape {
+            Shape::Box { x, y, w, h, from, to, radius, line, .. } => {
+                *x = left + (*x - left) * SCALE;
+                *y = top + (*y - top) * SCALE;
+                *w *= SCALE;
+                *h *= SCALE;
+                *radius *= SCALE;
+                *line *= SCALE;
+                *from = faded(*from, opacity);
+                *to = faded(*to, opacity);
+            }
+            Shape::Text { x, y, size, rgba, .. } => {
+                *x = left + (*x - left) * SCALE;
+                *y = top + (*y - top) * SCALE;
+                *size *= SCALE;
+                *rgba = faded(*rgba, opacity);
+            }
+        }
+    }
+}
+
+pub fn draw(menu: &Menu, aspect: f32, fade: f32) {
     // ViceHook hands back the same number for a font it has already made, and
     // -1 (drawn with its default font) if Windows has no such family.
     let font = |weight| unsafe { sys::createFont(c"Segoe UI".as_ptr(), weight, 0) };
     let regular = font(400);
     let semibold = font(600);
 
-    for shape in layout(menu, aspect) {
+    let mut shapes = layout(menu, aspect);
+    finish(&mut shapes, aspect, fade);
+    for shape in shapes {
         match shape {
             Shape::Box { x, y, w, h, from, to, across, radius, line } => unsafe {
                 sys::drawGradient(x, y, w, h, from, to, i32::from(across), radius, line);
@@ -244,6 +287,16 @@ mod tests {
             selected: 0,
             typing,
         }
+    }
+
+    #[test]
+    fn fade_runs_from_hidden_to_shown_and_back() {
+        assert_eq!(step_fade(0.0, true, 1.0), 1.0);
+        assert_eq!(step_fade(1.0, false, 1.0), 0.0);
+        let halfway = step_fade(0.0, true, FADE_SECONDS / 2.0);
+        assert!((halfway - 0.5).abs() < 1e-6);
+        assert_eq!(faded(0x1234_56FF, 0.0), 0x1234_5600);
+        assert_eq!(faded(0x1234_5680, 1.0), 0x1234_5680);
     }
 
     #[test]
