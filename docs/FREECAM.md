@@ -12,8 +12,9 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 |---|---|
 | Num Delete | Enable or disable freecam |
 | Num Enter | Open or close the SCARLETT camera settings menu (while freecam is active) |
-| Menu: Up / Down | Select a setting |
+| Menu: Up / Down | Select sensitivity, movement speed or Shift boost |
 | Menu: Left / Right | Adjust the selected slider |
+| Menu: T, number keys, Enter, Escape | Type an exact value, apply it or cancel |
 | Mouse movement / right stick | Look / rotate the detached camera |
 | R | Remove roll (tilt); keeps the view direction |
 | W / S | Forward / backward along the camera's viewing direction, including pitch |
@@ -22,13 +23,13 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 | Arrow keys | Slow keyboard look |
 | Q / E | Roll |
 | Z / C | Decrease / increase FOV |
-| Left Shift | 3x movement speed |
+| Left Shift | Apply the adjustable Shift boost multiplier |
 
 On ViceHook 0.29.2 the navigation-cluster Delete key also toggles freecam, because the host reports it the same way as keypad Delete.
 
 **Num Delete** means the decimal/delete key on the numeric keypad. It is recognized both with Num Lock on (VK_DECIMAL) and Num Lock off (the non-extended keypad Delete scan code).
 
-Mouse-look reads the game's own Windows Raw Input messages by subclassing the existing `sgaWindowClass` window procedure. It does not replace the process-wide Raw Input registration or swallow the game's input messages: SCARLETT reads the relative mouse deltas and then forwards each message to the original game window procedure. This avoids relying on a low-level mouse hook, which produced no callbacks in the tested VODKA session. Default mouse sensitivity is 0.0024 radians per count and can be adjusted live in the SCARLETT menu (0.2x–3.0x). The game's INPUT_LOOK_LR and INPUT_LOOK_UD controls remain available as a right-stick fallback. If another plugin hooks the same window after SCARLETT, SCARLETT stays in the chain and keeps its DLL loaded; restart the game to reload it. Mouse-look eases toward its target using a 0.14-second smoothing constant. Live-game behavior still needs confirmation with this new capture path.
+Mouse-look reads the game's own Windows Raw Input messages by subclassing the existing `sgaWindowClass` window procedure. It does not replace the process-wide Raw Input registration or swallow the game's input messages: SCARLETT reads the relative mouse deltas and then forwards each message to the original game window procedure. This avoids relying on a low-level mouse hook, which produced no callbacks in the tested VODKA session. Default mouse sensitivity is 0.0024 radians per count and can be adjusted live in the SCARLETT menu. The sensitivity slider spans 0.2x–5.0x; press T on the selected setting to type a custom positive value beyond the slider range. The game's INPUT_LOOK_LR and INPUT_LOOK_UD controls remain available as a right-stick fallback. If another plugin hooks the same window after SCARLETT, SCARLETT stays in the chain and keeps its DLL loaded; restart the game to reload it. Mouse-look eases toward its target using a 0.14-second smoothing constant. Live-game behavior still needs confirmation with this new capture path.
 
 While freecam is active, SCARLETT selectively blocks its camera-control keys with ViceHook's per-key block, alongside mouse clicks and pad navigation. Unrelated keyboard hotkeys such as F9 remain available to the game. It disables the hashed GTA VI movement, attack, aim, reload, enter/exit and vehicle-control actions, calls the verified PLAYER::SET_PLAYER_CONTROL(false) native every frame, and retains PLAYER::DISABLE_PLAYER_FIRING as a second firing guard. The control-action list uses GTA VI control-name hashes rather than numeric indices. SCARLETT's own keyboard-handler state remains available for freecam movement and camera controls. Num Enter is detected from the game's actual WM_KEYDOWN/WM_SYSKEYDOWN message and its keypad extended-key bit; ViceHook's generic key callback does not preserve that bit.
 
@@ -36,7 +37,7 @@ The game's global HUD-enable flag and minimap visibility override are disabled w
 
 Arrow-key look is 12 degrees per second, Q/E roll is 24 degrees per second. Look, movement and FOV changes are smoothed, so the camera eases in and out. Mouse-look uses the same eased orientation path for steadier motion. Hold an arrow key for a gradual adjustment; use the mouse for normal camera aiming.
 
-Default movement speed is 14 game-world units per second and can be adjusted live in the SCARLETT menu (2–40 units per second). Hold Left Shift for the existing 3x boost. W/S follow camera pitch: looking down and pressing W moves the camera down, while looking up and pressing W moves it up. A/D strafing stays horizontal; Space/Ctrl remain world-vertical controls. The movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
+Default movement speed is 14 game-world units per second and can be adjusted live in the SCARLETT menu. The movement-speed slider spans 2–100 units per second, and the Shift-boost slider spans 1x–10x (default 3x). Hold Left Shift to apply the configured boost. To exceed any slider range, select that setting, press T, type a positive number using the number row or numpad and the period key, then press Enter to apply; Escape cancels. Custom values are not clamped to slider ranges (the numeric editor accepts 0.01–1,000,000). W/S follow camera pitch: looking down and pressing W moves the camera down, while looking up and pressing W moves it up. A/D strafing stays horizontal; Space/Ctrl remain world-vertical controls. The movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
 
 When freecam exits, the player stays frozen for at least half a second while ground collision is requested, and is released once it reports loaded or after five seconds. The player is released at once if the plugin unloads.
 
@@ -79,5 +80,5 @@ If the screen remains black, the camera is not restored, gameplay input leaks th
 - The camera moves once per script tick, which can be slower than the frame rate and show as judder.
 - HUD and minimap visibility use the verified global HUD-enable and minimap-override natives and are restored on exit.
 - Player control is disabled every frame, backed by hashed control-action suppression and a separate firing guard. The final guarantee still requires live in-game validation on the exact VODKA/ViceHook combination.
-- The first in-game settings menu currently exposes live look-sensitivity and movement-speed sliders. Settings are session-only and reset to defaults when the plugin is reloaded. The desktop studio, screenshot management, bookmarks, camera paths, time and weather controls are not implemented.
+- The in-game settings menu exposes live sensitivity, movement-speed and Shift-boost sliders, plus numeric entry for custom values. Settings are session-only and reset to defaults when the plugin is reloaded. The desktop studio, screenshot management, bookmarks, camera paths, time and weather controls are not implemented.
 - In-game behavior, native semantics and cleanup still require real-session validation.
