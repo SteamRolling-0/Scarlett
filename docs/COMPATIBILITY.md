@@ -2,16 +2,24 @@
 
 ## Policy
 
-VODKA is the initial development/test environment, not a hard-coded dependency or the definition of SCARLETT compatibility. The architecture must permit additional compatible runtimes through independent adapters.
+VODKA is the initial development/test environment, not a hard-coded dependency or the definition of SCARLETT compatibility. Shared logic remains runtime-independent; each host integration is isolated behind an adapter.
 
-A runtime is not considered supported merely because it can launch the game. Compatibility requires evidence for the plugin loading mechanism, ABI, lifecycle, required native interfaces, and actual in-game validation.
+A runtime is not considered supported merely because it can launch the game. SCARLETT compatibility requires evidence for the plugin loading mechanism, ABI, lifecycle, required camera operations and actual in-game validation.
 
 ## Status vocabulary
 
-- **Supported:** documented interface and repeatable end-to-end test.
-- **Experimental:** implementation exists, but coverage or stability is incomplete.
-- **Unverified:** plausible target; interface or behavior has not been confirmed.
-- **Unsupported:** known technical blocker or no usable interface.
+- **Supported:** SCARLETT has a documented adapter and repeatable end-to-end test on that runtime.
+- **Experimental:** the adapter loads, but feature coverage or stability is incomplete.
+- **Unverified:** the host interface is documented or plausible, but SCARLETT has not been tested there.
+- **Unsupported:** a known technical blocker prevents integration.
+
+## Candidate adapters
+
+| Host interface | Potential layer coverage | SCARLETT status |
+|---|---|---|
+| ViceHook Rust plugin SDK | VODKA, LarpCity/Larp forks and VIctory-family runners, with coverage varying by runner | Initial adapter target; not yet tested in-game |
+| VISE plugin ABI | VISE documents a broad set of Windows compatibility layers and a separate plugin ABI | Future independent adapter; unverified |
+| modsdk C ABI | Darner, LarpCity and VODKA | Future adapter; VODKA support in the current SDK release is marked not yet played in-game |
 
 ## Verification checklist
 
@@ -24,8 +32,13 @@ For each runtime, record:
 5. Available camera/world APIs and their semantics.
 6. Communication options and permissions.
 7. Game build/runtime version tested.
-8. Reproducible load, camera movement and cleanup results.
+8. Reproducible load, detached-camera movement, streaming-focus and cleanup results.
 
-## Initial target
+## Current evidence
 
-VODKA: **Unverified** until its current extension interface and loader contract have been inspected and a minimal plugin has been tested. Other community runtimes remain unverified until individually researched and tested.
+- ViceHook's compatibility document names VODKA, LarpCity/Larp forks and VIctory-family runners. It reports actual VODKA and VIctory-NVIDIA runs for its own releases. This does not mean SCARLETT has been tested on those runners.
+- ViceHook provides a first-party Rust plugin crate and documents building .asi plugins directly with Cargo.
+- VISE documents its own plugin ABI and support across a wider set of runners. A VISE adapter must use that ABI; it cannot be assumed to load a ViceHook Rust plugin.
+- modsdk documents a stable C ABI and VODKA, LarpCity and Darner host identifiers, but its current README marks VODKA support as not yet played in-game.
+
+See docs/RUNTIME-RESEARCH.md for links and implementation notes.
