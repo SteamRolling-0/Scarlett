@@ -23,5 +23,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --workspace
-      - name: Build game plugin
-        run: cargo build --release -p scarlett-plugin-vicehook
+      - name: Package game plugin
+        shell: pwsh
+        run: .\crates\scarlett-plugin-vicehook\build.ps1
+      - name: Upload experimental plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: Scarlett-ViceHook-Freecam-POC
+          path: dist/Scarlett.asi
+          if-no-files-found: error
+          retention-days: 14
