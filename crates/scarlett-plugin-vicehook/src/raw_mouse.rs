@@ -148,6 +148,8 @@ pub fn start() -> bool {
     // Still hooked from before (see `stop`): never hook the same window twice.
     let hooked = INPUT_WINDOW.load(Ordering::Acquire);
     if !hooked.is_null() && unsafe { IsWindow(hooked) } != 0 {
+        // `stop` may have removed only the keyboard hook.
+        unsafe { hook_keyboard(GAME_WINDOW.load(Ordering::Acquire), hooked) };
         RAW_READY.store(true, Ordering::Release);
         return true;
     }
@@ -236,35 +238,37 @@ pub fn start() -> bool {
         // another layer changed the window proc between the read and write.
         PREVIOUS_WNDPROC.store(installed, Ordering::Release);
 
-        // The registered mouse Raw Input target is not guaranteed to be the
-        // window that receives normal keyboard messages. Tap the game window
-        // too when those HWNDs differ, without changing its input delivery.
-        if game_window != input_window {
-            let already_hooked = KEYBOARD_WINDOW.load(Ordering::Acquire);
-            if already_hooked != game_window || IsWindow(already_hooked) == 0 {
-                let key_previous = GetWindowLongPtrW(game_window, GWLP_WNDPROC);
-                if key_previous == 0 {
-                    vicehook::log("SCARLETT: could not read the game's keyboard window procedure");
-                } else {
-                    let key_installed = SetWindowLongPtrW(
-                        game_window,
-                        GWLP_WNDPROC,
-                        keyboard_window_proc as *const () as isize,
-                    );
-                    if key_installed == 0 {
-                        vicehook::log("SCARLETT: could not attach the game's keyboard window procedure");
-                    } else {
-                        PREVIOUS_KEYBOARD_WNDPROC.store(key_installed, Ordering::Release);
-                        KEYBOARD_WINDOW.store(game_window, Ordering::Release);
-                    }
-                }
-            }
-        }
+        hook_keyboard(game_window, input_window);
 
         RAW_READY.store(true, Ordering::Release);
         vicehook::log("SCARLETT: attached to GTA VI mouse-input window procedure");
         true
     }
+}
+
+/// The registered mouse Raw Input target is not guaranteed to be the window
+/// that receives normal keyboard messages. Tap the game window too when those
+/// HWNDs differ, without changing its input delivery.
+unsafe fn hook_keyboard(game_window: *mut c_void, input_window: *mut c_void) {
+    if game_window.is_null() || game_window == input_window {
+        return;
+    }
+    let already_hooked = KEYBOARD_WINDOW.load(Ordering::Acquire);
+    if already_hooked == game_window && IsWindow(already_hooked) != 0 {
+        return;
+    }
+    let previous = GetWindowLongPtrW(game_window, GWLP_WNDPROC);
+    if previous == 0 {
+        vicehook::log("SCARLETT: could not read the game's keyboard window procedure");
+        return;
+    }
+    let installed = SetWindowLongPtrW(game_window, GWLP_WNDPROC, keyboard_window_proc as *const () as isize);
+    if installed == 0 {
+        vicehook::log("SCARLETT: could not attach the game's keyboard window procedure");
+        return;
+    }
+    PREVIOUS_KEYBOARD_WNDPROC.store(installed, Ordering::Release);
+    KEYBOARD_WINDOW.store(game_window, Ordering::Release);
 }
 
 /// Stops capturing and unhooks. The saved window procedure is never cleared,

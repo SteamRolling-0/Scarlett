@@ -35,10 +35,10 @@ const VK_NUMPAD_DECIMAL: u32 = 0x6E;
 const VK_RETURN: u32 = 0x0D;
 const VK_DELETE: u32 = 0x2E;
 const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
-const MENU_INPUT_KEYS: [u32; 27] = [
+const MENU_INPUT_KEYS: [u32; 25] = [
     0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
     0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
-    VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, 0xBD, 0x6D,
+    VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN,
 ];
 const CAMERA_CONTROL_KEYS: [u32; 19] = [
     VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
@@ -46,6 +46,15 @@ const CAMERA_CONTROL_KEYS: [u32; 19] = [
     VK_NUMPAD_DECIMAL, VK_DELETE, VK_RETURN,
 ];
 const ROT_ORDER_YXZ: i32 = 2;
+// Typed values may go past the sliders, but only this far.
+const TYPED_LOOK_LIMITS: (f32, f32) = (0.05, 20.0);
+const TYPED_SPEED_LIMITS: (f32, f32) = (0.1, 1000.0);
+const TYPED_BOOST_LIMITS: (f32, f32) = (0.1, 50.0);
+// Holding Left or Right repeats after the delay, once per interval.
+const REPEAT_DELAY_SECONDS: f32 = 0.35;
+const REPEAT_INTERVAL_SECONDS: f32 = 0.05;
+// The keypad Enter that applies a typed value can be reported twice.
+const ENTER_GUARD_SECONDS: f32 = 0.25;
 const DEFAULT_MOVE_SPEED: f32 = 14.0;
 const MIN_MOVE_SPEED: f32 = 2.0;
 const MAX_MOVE_SPEED: f32 = 100.0;
@@ -60,7 +69,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 23";
+const BUILD: &str = "build 24";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -124,6 +133,27 @@ struct CameraState {
     editing_value: bool,
     edit_buffer: [u8; 16],
     edit_len: usize,
+    repeat_left: f32,
+    repeat_right: f32,
+    enter_guard: f32,
+}
+
+/// Menu settings, kept while freecam is off.
+#[derive(Clone, Copy)]
+struct Settings {
+    look_sensitivity: f32,
+    move_speed: f32,
+    boost_multiplier: f32,
+}
+
+static SAVED_SETTINGS: Mutex<Settings> = Mutex::new(Settings {
+    look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
+    move_speed: DEFAULT_MOVE_SPEED,
+    boost_multiplier: DEFAULT_BOOST_MULTIPLIER,
+});
+
+fn saved_settings() -> std::sync::MutexGuard<'static, Settings> {
+    SAVED_SETTINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 static CAMERA_STATE: Mutex<Option<CameraState>> = Mutex::new(None);
@@ -253,6 +283,12 @@ fn cleanup(state: &mut Option<CameraState>) {
         return;
     };
 
+    *saved_settings() = Settings {
+        look_sensitivity: camera.look_sensitivity,
+        move_speed: camera.move_speed,
+        boost_multiplier: camera.boost_multiplier,
+    };
+
     set_player_control_enabled(true);
     set_game_hud_visible(true);
 
@@ -360,6 +396,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     // Freecam owns the freeze again.
     lock_release().take();
 
+    let settings = *saved_settings();
     *state = Some(CameraState {
         handle: camera,
         player,
@@ -368,17 +405,20 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         fov_degrees,
         target_fov_degrees: fov_degrees,
         movement: MoveInput::default(),
-        speed: DEFAULT_MOVE_SPEED,
+        speed: settings.move_speed,
         previous_position: world_position,
-        look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
-        move_speed: DEFAULT_MOVE_SPEED,
-        boost_multiplier: DEFAULT_BOOST_MULTIPLIER,
+        look_sensitivity: settings.look_sensitivity,
+        move_speed: settings.move_speed,
+        boost_multiplier: settings.boost_multiplier,
         menu_open: false,
         menu_fade: 0.0,
         selected_setting: 0,
         editing_value: false,
         edit_buffer: [0; 16],
         edit_len: 0,
+        repeat_left: 0.0,
+        repeat_right: 0.0,
+        enter_guard: 0.0,
     });
 
     raw_mouse::set_capture_active(true);
@@ -434,30 +474,59 @@ fn numpad_delete_pressed() -> bool {
     NUMPAD_DELETE_PRESSED.swap(false, Ordering::Relaxed)
 }
 
-fn set_selected_setting_value(camera: &mut CameraState, value: f32) {
-    match camera.selected_setting {
-        0 => camera.look_sensitivity = value,
-        1 => camera.move_speed = value,
-        _ => camera.boost_multiplier = value,
-    }
+/// Applies a typed value, limited to what the camera can cope with.
+/// Returns the value actually used.
+fn set_selected_setting_value(camera: &mut CameraState, value: f32) -> f32 {
+    let (setting, (minimum, maximum)) = match camera.selected_setting {
+        0 => (&mut camera.look_sensitivity, TYPED_LOOK_LIMITS),
+        1 => (&mut camera.move_speed, TYPED_SPEED_LIMITS),
+        _ => (&mut camera.boost_multiplier, TYPED_BOOST_LIMITS),
+    };
+    *setting = value.clamp(minimum, maximum);
+    *setting
+}
+
+/// One arrow step along the slider. A typed value outside the slider's range
+/// is stepped from where it is, never snapped back to the end of the slider.
+fn step_value(current: f32, change: f32, minimum: f32, maximum: f32) -> f32 {
+    (current + change).clamp(current.min(minimum), current.max(maximum))
 }
 
 fn adjust_selected_setting(camera: &mut CameraState, direction: f32) {
-    match camera.selected_setting {
-        0 => {
-            camera.look_sensitivity =
-                (camera.look_sensitivity + direction * 0.1)
-                    .clamp(MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY);
-        }
-        1 => {
-            camera.move_speed =
-                (camera.move_speed + direction).clamp(MIN_MOVE_SPEED, MAX_MOVE_SPEED);
-        }
-        _ => {
-            camera.boost_multiplier =
-                (camera.boost_multiplier + direction * 0.1)
-                    .clamp(MIN_BOOST_MULTIPLIER, MAX_BOOST_MULTIPLIER);
-        }
+    let (setting, step, minimum, maximum) = match camera.selected_setting {
+        0 => (&mut camera.look_sensitivity, 0.1, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY),
+        1 => (&mut camera.move_speed, 1.0, MIN_MOVE_SPEED, MAX_MOVE_SPEED),
+        _ => (&mut camera.boost_multiplier, 0.1, MIN_BOOST_MULTIPLIER, MAX_BOOST_MULTIPLIER),
+    };
+    *setting = step_value(*setting, direction * step, minimum, maximum);
+}
+
+/// Whether an arrow should step this tick: once when pressed, then repeatedly
+/// while held. `timer` counts down to the next repeat.
+fn repeat_step(timer: &mut f32, pressed: bool, held: bool, delta_seconds: f32) -> bool {
+    if pressed {
+        *timer = REPEAT_DELAY_SECONDS;
+        return true;
+    }
+    if !held {
+        return false;
+    }
+    *timer -= delta_seconds;
+    if *timer <= 0.0 {
+        *timer = REPEAT_INTERVAL_SECONDS;
+        return true;
+    }
+    false
+}
+
+fn next_setting(selected: usize, up: bool) -> usize {
+    (selected + if up { 2 } else { 1 }) % 3
+}
+
+/// Forgets presses made while the menu was closed, so they don't act on opening.
+fn discard_menu_presses() {
+    for key in MENU_INPUT_KEYS.into_iter().chain([VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT]) {
+        let _ = vicehook::key_pressed(key);
     }
 }
 
@@ -476,7 +545,7 @@ fn append_edit_char(camera: &mut CameraState, character: u8) {
 
 fn parse_custom_setting_value(text: &str) -> Option<f32> {
     let value = text.parse::<f32>().ok()?;
-    value.is_finite().then_some(value)
+    (value.is_finite() && value > 0.0).then_some(value)
 }
 
 fn commit_typed_value(camera: &mut CameraState) -> bool {
@@ -486,14 +555,17 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
     let Some(value) = parse_custom_setting_value(text) else {
         return false;
     };
-    set_selected_setting_value(camera, value);
+    if set_selected_setting_value(camera, value) != value {
+        vicehook::notify("SCARLETT: value limited to the allowed range");
+    }
+    camera.enter_guard = ENTER_GUARD_SECONDS;
     camera.editing_value = false;
     camera.edit_len = 0;
     camera.edit_buffer = [0; 16];
     true
 }
 
-fn update_settings_menu(camera: &mut CameraState) {
+fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if camera.editing_value {
         // Navigation keys are ignored in text-entry mode; consume their press
         // edges so they cannot move selection after the editor closes.
@@ -524,14 +596,8 @@ fn update_settings_menu(camera: &mut CameraState) {
         if vicehook::key_pressed(VK_OEM_PERIOD) {
             append_edit_char(camera, b'.');
         }
-        if camera.edit_len == 0
-            && (vicehook::key_pressed(0xBD) || vicehook::key_pressed(0x6D))
-        {
-            append_edit_char(camera, b'-');
-        }
-
         if vicehook::key_pressed(VK_RETURN) && !commit_typed_value(camera) {
-            vicehook::notify("SCARLETT: enter a valid finite number");
+            vicehook::notify("SCARLETT: enter a number above 0");
         }
         return;
     }
@@ -550,12 +616,18 @@ fn update_settings_menu(camera: &mut CameraState) {
         return;
     }
 
-    if vicehook::key_pressed(VK_UP) || vicehook::key_pressed(VK_DOWN) {
-        camera.selected_setting = (camera.selected_setting + 1) % 3;
+    if vicehook::key_pressed(VK_UP) {
+        camera.selected_setting = next_setting(camera.selected_setting, true);
     }
-    let increase = vicehook::key_pressed(VK_RIGHT);
-    let decrease = vicehook::key_pressed(VK_LEFT);
-    let direction = if increase { 1.0 } else if decrease { -1.0 } else { 0.0 };
+    if vicehook::key_pressed(VK_DOWN) {
+        camera.selected_setting = next_setting(camera.selected_setting, false);
+    }
+    let arrow = |key, timer: &mut f32| {
+        repeat_step(timer, vicehook::key_pressed(key), vicehook::key_down(key), delta_seconds)
+    };
+    let increase = arrow(VK_RIGHT, &mut camera.repeat_right);
+    let decrease = arrow(VK_LEFT, &mut camera.repeat_left);
+    let direction = f32::from(i8::from(increase) - i8::from(decrease));
     if direction != 0.0 {
         adjust_selected_setting(camera, direction);
     }
@@ -612,7 +684,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
-    let toggle_off = numpad_delete_pressed();
+    let mut toggle_off = numpad_delete_pressed();
 
     let Some(snapshot) = *state else {
         return;
@@ -628,41 +700,21 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
     block_game_controls(snapshot.menu_open);
 
+    // While typing, the keypad's "." is a decimal point, not the freecam toggle.
+    if toggle_off && snapshot.editing_value {
+        if let Some(camera) = state.as_mut() {
+            append_edit_char(camera, b'.');
+        }
+        toggle_off = false;
+    }
+
     if toggle_off {
         cleanup(state);
         vicehook::notify("SCARLETT freecam disabled");
         return;
     }
 
-    if raw_mouse::take_numpad_enter_pressed() {
-        if let Some(camera) = state.as_mut() {
-            if camera.menu_open && camera.editing_value {
-                // Leave Enter queued for the numeric editor to apply the value.
-            } else {
-                let _ = vicehook::key_pressed(VK_RETURN);
-                camera.menu_open = !camera.menu_open;
-                raw_mouse::take();
-                vicehook::notify(if camera.menu_open {
-                    "SCARLETT camera settings opened"
-                } else {
-                    "SCARLETT camera settings closed"
-                });
-            }
-        }
-    }
-    if let Some(camera) = state.as_mut() {
-        camera.menu_fade = menu_ui::step_fade(camera.menu_fade, camera.menu_open, delta_seconds);
-        if camera.menu_open {
-            raw_mouse::take();
-            update_settings_menu(camera);
-            draw_settings_menu(camera);
-            return;
-        }
-        // Keep drawing while it fades out; the camera is already back in control.
-        if camera.menu_fade > 0.0 {
-            draw_settings_menu(camera);
-        }
-    }
+    let enter = raw_mouse::take_numpad_enter_pressed();
 
     raw_mouse::update_context();
 
@@ -670,21 +722,43 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     };
 
+    // While typing, Enter belongs to the value editor.
+    camera.enter_guard = (camera.enter_guard - delta_seconds).max(0.0);
+    if enter && !camera.editing_value && camera.enter_guard <= 0.0 {
+        camera.menu_open = !camera.menu_open;
+        discard_menu_presses();
+        vicehook::notify(if camera.menu_open {
+            "SCARLETT camera settings opened"
+        } else {
+            "SCARLETT camera settings closed"
+        });
+    }
+    camera.menu_fade = menu_ui::step_fade(camera.menu_fade, camera.menu_open, delta_seconds);
+    if camera.menu_open {
+        update_settings_menu(camera, delta_seconds);
+    }
+    // Drawn while open and while fading out. The camera stays under control.
+    if camera.menu_fade > 0.0 {
+        draw_settings_menu(camera);
+    }
+
     let (mouse_x, mouse_y) = raw_mouse::take();
 
     // Input changes the targets; the rendered pose eases toward them below.
+    // With the menu open the arrow keys belong to it.
+    let arrows = !camera.menu_open;
     let target = &mut camera.target_orientation;
     let look_step = LOOK_SPEED_DEGREES.to_radians() * delta_seconds;
-    if vicehook::key_down(VK_UP) {
+    if arrows && vicehook::key_down(VK_UP) {
         target.pitch += look_step;
     }
-    if vicehook::key_down(VK_DOWN) {
+    if arrows && vicehook::key_down(VK_DOWN) {
         target.pitch -= look_step;
     }
-    if vicehook::key_down(VK_LEFT) {
+    if arrows && vicehook::key_down(VK_LEFT) {
         target.yaw += look_step;
     }
-    if vicehook::key_down(VK_RIGHT) {
+    if arrows && vicehook::key_down(VK_RIGHT) {
         target.yaw -= look_step;
     }
 
@@ -897,12 +971,34 @@ mod tests {
         assert_eq!(slider_ratio(8.0, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY), 1.0);
     }
     #[test]
+    fn up_and_down_select_in_opposite_directions() {
+        assert_eq!(next_setting(0, true), 2);
+        assert_eq!(next_setting(0, false), 1);
+        assert_eq!(next_setting(next_setting(1, true), false), 1);
+    }
+    #[test]
+    fn a_held_arrow_repeats_after_a_delay() {
+        let mut timer = 0.0;
+        assert!(repeat_step(&mut timer, true, true, 0.02));
+        assert!(!repeat_step(&mut timer, false, true, 0.02));
+        assert!(repeat_step(&mut timer, false, true, REPEAT_DELAY_SECONDS));
+        assert!(repeat_step(&mut timer, false, true, REPEAT_INTERVAL_SECONDS));
+        assert!(!repeat_step(&mut timer, false, false, 1.0));
+    }
+    #[test]
+    fn arrows_do_not_snap_a_typed_value_back() {
+        assert_eq!(step_value(150.0, 1.0, 2.0, 100.0), 150.0);
+        assert_eq!(step_value(150.0, -1.0, 2.0, 100.0), 149.0);
+        assert_eq!(step_value(100.0, 1.0, 2.0, 100.0), 100.0);
+        assert_eq!(step_value(2.0, -1.0, 2.0, 100.0), 2.0);
+    }
+    #[test]
     fn typed_values_can_exceed_slider_ranges() {
         assert_eq!(parse_custom_setting_value("150"), Some(150.0));
         assert_eq!(parse_custom_setting_value("7.5"), Some(7.5));
         assert_eq!(parse_custom_setting_value("25"), Some(25.0));
-        assert_eq!(parse_custom_setting_value("0"), Some(0.0));
-        assert_eq!(parse_custom_setting_value("-0.5"), Some(-0.5));
+        assert_eq!(parse_custom_setting_value("0"), None);
+        assert_eq!(parse_custom_setting_value("-0.5"), None);
         assert_eq!(parse_custom_setting_value("NaN"), None);
         assert_eq!(parse_custom_setting_value("inf"), None);
     }

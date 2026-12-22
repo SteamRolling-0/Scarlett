@@ -12,8 +12,8 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 |---|---|
 | Num Delete | Enable or disable freecam |
 | Num Enter | Open or close the SCARLETT camera settings menu (while freecam is active) |
-| Menu: Up / Down | Select sensitivity, movement speed or Shift boost |
-| Menu: Left / Right | Adjust the selected slider |
+| Menu: Up / Down | Move to the setting above or below |
+| Menu: Left / Right | Adjust the selected slider; hold to keep going |
 | Menu: T, number keys, Enter, Escape | Type an exact value, apply it or cancel |
 | Mouse movement / right stick | Look / rotate the detached camera |
 | R | Remove roll (tilt); keeps the view direction |
@@ -37,7 +37,7 @@ The game's global HUD-enable flag and minimap visibility override are disabled w
 
 Arrow-key look is 12 degrees per second, Q/E roll is 24 degrees per second. Look, movement and FOV changes are smoothed, so the camera eases in and out. Mouse-look uses the same eased orientation path for steadier motion. Hold an arrow key for a gradual adjustment; use the mouse for normal camera aiming.
 
-Default movement speed is 14 game-world units per second and can be adjusted live in the SCARLETT menu. The movement-speed slider spans 2–100 units per second, and the Shift-boost slider spans 1x–10x (default 3x). Hold Left Shift to apply the configured boost. To exceed any slider range, select that setting, press T, type a number using the number row or numpad (use the period key for decimals and minus for negative values), then press Enter to apply; Escape cancels. Custom values are not clamped to slider ranges and accept finite signed decimal numbers. W/S follow camera pitch: looking down and pressing W moves the camera down, while looking up and pressing W moves it up. A/D strafing stays horizontal; Space/Ctrl remain world-vertical controls. The movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
+Default movement speed is 14 game-world units per second and can be adjusted live in the SCARLETT menu. The movement-speed slider spans 2–100 units per second, and the Shift-boost slider spans 1x–10x (default 3x). Hold Left Shift to apply the configured boost. To exceed any slider range, select that setting, press T, type a number using the number row or numpad (use the period or keypad decimal key for decimals), then press Enter to apply; Escape cancels. Typed values must be above 0 and are limited to 0.05x–20x sensitivity, 0.1–1000 units per second and 0.1x–50x boost. The camera can still be flown with the menu open; only the arrow keys are taken over by the menu. W/S follow camera pitch: looking down and pressing W moves the camera down, while looking up and pressing W moves it up. A/D strafing stays horizontal; Space/Ctrl remain world-vertical controls. The movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
 
 When freecam exits, the player stays frozen for at least half a second while ground collision is requested, and is released once it reports loaded or after five seconds. The player is released at once if the plugin unloads.
 
@@ -80,5 +80,5 @@ If the screen remains black, the camera is not restored, gameplay input leaks th
 - The camera moves once per script tick, which can be slower than the frame rate and show as judder.
 - HUD and minimap visibility use the verified global HUD-enable and minimap-override natives and are restored on exit.
 - Player control is disabled every frame, backed by hashed control-action suppression and a separate firing guard. The final guarantee still requires live in-game validation on the exact VODKA/ViceHook combination.
-- The in-game settings menu exposes live sensitivity, movement-speed and Shift-boost sliders, plus numeric entry for custom values. Settings are session-only and reset to defaults when the plugin is reloaded. The desktop studio, screenshot management, bookmarks, camera paths, time and weather controls are not implemented.
+- The in-game settings menu exposes live sensitivity, movement-speed and Shift-boost sliders, plus numeric entry for custom values. Settings are kept when freecam is toggled and reset to defaults when the plugin is reloaded. The desktop studio, screenshot management, bookmarks, camera paths, time and weather controls are not implemented.
 - In-game behavior, native semantics and cleanup still require real-session validation.
