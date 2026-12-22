@@ -11,15 +11,18 @@ pub struct MoveInput {
     pub up: f32,
 }
 
-/// Move a pose relative to its yaw, using RAGE world axes (+Y north, +Z up).
-/// Forward stays level whatever the pitch; only `input.up` changes height.
+/// Move a pose relative to its yaw and pitch, using RAGE world axes (+Y north, +Z up).
+/// Forward/back follows the camera's viewing angle; strafing stays level and
+/// `input.up` remains a world-vertical movement control.
 pub fn translate_local(pose: &mut CameraPose, input: MoveInput, speed: f32, delta_seconds: f32) {
     let yaw = pose.orientation.yaw;
+    let pitch = pose.orientation.pitch;
+    let pitch_cos = pitch.cos();
 
     let forward = Vec3 {
-        x: -yaw.sin(),
-        y: yaw.cos(),
-        z: 0.0,
+        x: -yaw.sin() * pitch_cos,
+        y: yaw.cos() * pitch_cos,
+        z: pitch.sin(),
     };
     let right = Vec3 {
         x: yaw.cos(),
@@ -94,11 +97,29 @@ mod tests {
     }
 
     #[test]
-    fn forward_stays_level_when_looking_down() {
+    fn forward_follows_downward_camera_pitch() {
         let mut pose = CameraPose::default();
-        pose.orientation.pitch = -1.5;
+        pose.orientation.pitch = -std::f32::consts::FRAC_PI_4;
         translate_local(&mut pose, MoveInput { forward: 1.0, ..Default::default() }, 4.0, 0.5);
-        assert!((pose.position.y - 2.0).abs() < 1e-5);
+        assert!(pose.position.y > 0.0);
+        assert!(pose.position.z < 0.0);
+    }
+
+    #[test]
+    fn forward_follows_upward_camera_pitch() {
+        let mut pose = CameraPose::default();
+        pose.orientation.pitch = std::f32::consts::FRAC_PI_4;
+        translate_local(&mut pose, MoveInput { forward: 1.0, ..Default::default() }, 4.0, 0.5);
+        assert!(pose.position.y > 0.0);
+        assert!(pose.position.z > 0.0);
+    }
+
+    #[test]
+    fn strafing_stays_level_when_camera_is_pitched() {
+        let mut pose = CameraPose::default();
+        pose.orientation.pitch = -std::f32::consts::FRAC_PI_4;
+        translate_local(&mut pose, MoveInput { right: 1.0, ..Default::default() }, 4.0, 0.5);
+        assert!(pose.position.x > 0.0);
         assert_eq!(pose.position.z, 0.0);
     }
 
