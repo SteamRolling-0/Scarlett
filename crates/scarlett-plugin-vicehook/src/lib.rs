@@ -484,9 +484,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         let rendered_y = rendered_readback.y;
         let rendered_z = rendered_readback.z;
         vicehook::log(&format!(
-            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({sent_x:.4},{sent_y:.4},{sent_z:.4}) cam_readback_rad=({cam_x:.4},{cam_y:.4},{cam_z:.4}) rendered_rad=({rendered_x:.4},{rendered_y:.4},{rendered_z:.4}) focus={} raw_messages={} accepted={} read_errors={} non_mouse={} absolute={}",
+            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({sent_x:.4},{sent_y:.4},{sent_z:.4}) cam_readback_rad=({cam_x:.4},{cam_y:.4},{cam_z:.4}) rendered_rad=({rendered_x:.4},{rendered_y:.4},{rendered_z:.4}) focus={} raw_messages={} accepted={} read_errors={} non_mouse={} absolute={} legacy_moves={}",
             applied.0, applied.1,
-            raw_mouse::is_game_foreground(), raw.0, raw.1, raw.2, raw.3, raw.4
+            raw_mouse::is_game_foreground(), raw.0, raw.1, raw.2, raw.3, raw.4, raw.5
         ));
     }
 }
