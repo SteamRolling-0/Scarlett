@@ -5,7 +5,7 @@
 //! mouse registration and `stop` hands back whatever was registered before.
 
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -14,6 +14,7 @@ const WM_INPUT: u32 = 0x00FF;
 const RID_INPUT: u32 = 0x1000_0003;
 const RIM_TYPEMOUSE: u32 = 0;
 const MOUSE_MOVE_ABSOLUTE: u16 = 1;
+const GWLP_WNDPROC: i32 = -4;
 const RIDEV_REMOVE: u32 = 0x0001;
 const RIDEV_INPUTSINK: u32 = 0x0100;
 const USAGE_PAGE_GENERIC: u16 = 1;
@@ -56,6 +57,9 @@ extern "system" {
         parent: *mut c_void, menu: *mut c_void, instance: *mut c_void, param: *mut c_void,
     ) -> *mut c_void;
     fn DestroyWindow(window: *mut c_void) -> i32;
+    fn SetWindowLongPtrW(window: *mut c_void, index: i32, value: isize) -> isize;
+    fn CallWindowProcW(previous: Option<WindowProc>, window: *mut c_void, message: u32, w_param: usize, l_param: isize) -> isize;
+    fn DefWindowProcW(window: *mut c_void, message: u32, w_param: usize, l_param: isize) -> isize;
     fn RegisterRawInputDevices(devices: *const Device, count: u32, size: u32) -> i32;
     fn GetRegisteredRawInputDevices(devices: *mut Device, count: *mut u32, size: u32) -> u32;
     fn GetRawInputData(input: *mut c_void, command: u32, data: *mut c_void, size: *mut u32, header_size: u32) -> u32;
@@ -73,6 +77,7 @@ static RAW_NON_MOUSE: AtomicU32 = AtomicU32::new(0);
 static RAW_ABSOLUTE: AtomicU32 = AtomicU32::new(0);
 static RAW_OUTSIDE_GAME: AtomicU32 = AtomicU32::new(0);
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static PREVIOUS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// Movement in mouse counts since the last call.
@@ -168,6 +173,28 @@ fn cursor_over_game() -> bool {
     }
 }
 
+type WindowProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+
+/// Receive WM_INPUT in the target window procedure itself. This avoids relying
+/// on the STATIC control's default message handling to forward the raw event.
+unsafe extern "system" fn raw_window_proc(
+    window: *mut c_void,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    if message == WM_INPUT {
+        read(l_param as *mut c_void);
+    }
+    let previous = PREVIOUS_WNDPROC.load(Ordering::Relaxed);
+    if previous != 0 {
+        let previous_proc: WindowProc = unsafe { core::mem::transmute(previous) };
+        unsafe { CallWindowProcW(Some(previous_proc), window, message, w_param, l_param) }
+    } else {
+        unsafe { DefWindowProcW(window, message, w_param, l_param) }
+    }
+}
+
 fn read(handle: *mut c_void) {
     RAW_MESSAGES.fetch_add(1, Ordering::Relaxed);
     let mut input: Input = unsafe { core::mem::zeroed() };
@@ -212,6 +239,18 @@ fn listen(ready: mpsc::Sender<bool>) {
         let _ = ready.send(false);
         return;
     }
+    // Subclass the hidden target so WM_INPUT is handled by Scarlett's own
+    // window procedure before the original STATIC procedure performs cleanup.
+    let previous_proc = unsafe {
+        SetWindowLongPtrW(window, GWLP_WNDPROC, raw_window_proc as *const () as isize)
+    };
+    if previous_proc == 0 {
+        unsafe { DestroyWindow(window) };
+        let _ = ready.send(false);
+        return;
+    }
+    PREVIOUS_WNDPROC.store(previous_proc, Ordering::Relaxed);
+
     let previous = previous_mouse_registration();
     let ours = Device { usage_page: USAGE_PAGE_GENERIC, usage: USAGE_MOUSE, flags: RIDEV_INPUTSINK, target: window };
     if !register(&ours) {
@@ -224,13 +263,14 @@ fn listen(ready: mpsc::Sender<bool>) {
     // Creating the window gave this thread a message queue, so WM_QUIT can arrive.
     let _ = ready.send(true);
     while unsafe { GetMessageW(&mut message, null, 0, 0) } > 0 {
-        if message.message == WM_INPUT {
-            read(message.l_param as *mut c_void);
-        }
         unsafe { DispatchMessageW(&message) };
     }
     register(&previous.unwrap_or(Device {
         usage_page: USAGE_PAGE_GENERIC, usage: USAGE_MOUSE, flags: RIDEV_REMOVE, target: null,
     }));
+    let previous_proc = PREVIOUS_WNDPROC.swap(0, Ordering::Relaxed);
+    if previous_proc != 0 {
+        unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, previous_proc) };
+    }
     unsafe { DestroyWindow(window) };
 }
