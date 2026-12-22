@@ -1,0 +1,72 @@
+# First freecam proof of concept
+
+## Status
+
+The ViceHook Rust plugin compiles in Windows CI, but live-game stability still requires in-game validation. Treat this as an experimental proof of concept, not a supported release.
+
+The first test is deliberately on-foot only. Exit any vehicle before toggling freecam.
+
+## Controls
+
+| Input | Action |
+|---|---|
+| Num Delete | Enable or disable freecam |
+| Mouse movement | Look / rotate the detached camera |
+| W / S | Forward / backward |
+| A / D | Strafe left / right |
+| Space / Ctrl | Move up / down |
+| Arrow keys | Slow keyboard look |
+| Q / E | Roll |
+| Z / C | Decrease / increase FOV |
+| Left Shift | 3x movement speed |
+
+**Num Delete** means the decimal/delete key on the numeric keypad. It is recognized both with Num Lock on (VK_DECIMAL) and Num Lock off (the non-extended keypad Delete scan code).
+
+Mouse-look uses a dedicated Windows low-level mouse hook with a lightweight callback that only reads cached state and updates atomic deltas. Foreground-process, clip-rectangle and cursor-visibility checks run once per game tick. A cursor counts as captured when it is either pinned or hidden, matching ViceHook's own cursor-held detection; SCARLETT accepts host-injected movement events in either captured mode and measures them from the cached cursor position. With an ordinary visible/unpinned cursor, physical event positions are compared. SCARLETT does not move or recenter the cursor. Mouse sensitivity is 0.001 radians per pixel, with per-update movement capped to reject input spikes. Mouse move, click and wheel messages are withheld from the game while freecam owns input.
+
+While freecam is active, SCARLETT blocks ViceHook's keyboard, mouse-pointer and pad-navigation paths every frame. It disables the hashed GTA VI movement, attack, aim, reload, enter/exit and vehicle-control actions, calls the verified PLAYER::SET_PLAYER_CONTROL(false) native every frame, and retains PLAYER::DISABLE_PLAYER_FIRING as a second firing guard. The control-action list uses GTA VI control-name hashes rather than numeric indices. SCARLETT's own keyboard-handler state remains available for freecam movement and camera controls.
+
+The game's global HUD-enable flag and minimap visibility override are disabled when freecam starts and restored when it exits. These are the verified GTA VI 1.0.2.1 natives HUD::_SET_HUD_ENABLED (0xE51744387071BD00) and MAP::_SET_SHOW_MINIMAP_OVERRIDE (0xA1EA197B49682366).
+
+Arrow-key look is intentionally slower at 20 degrees per second. Hold an arrow key for a gradual adjustment; use the mouse for normal camera aiming.
+
+Base movement speed is 14 game-world units per second. The current movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
+
+## Build
+
+From the repository root on Windows with stable Rust and the MSVC target:
+
+    cargo test --workspace
+    cargo build --release -p scarlett-plugin-vicehook
+
+Or run the PowerShell packaging script:
+
+    .\crates\scarlett-plugin-vicehook\build.ps1
+
+It copies the built plugin to dist/Scarlett.asi. Install it using the plugin location and loading instructions for the exact ViceHook release in use; do not assume a VISE plugin directory or another runtime's loader path is interchangeable.
+
+## First in-game test
+
+1. Use a backed-up, offline/single-player game session.
+2. Start in free roam on foot, away from cutscenes and scripted camera sequences.
+3. Load Scarlett.asi through ViceHook and confirm the SCARLETT ready notification and the mouse-hook-ready entry in ViceHook.log.
+4. Press Num Delete. Confirm the game HUD and minimap disappear, and the player cannot move, aim, fire, switch weapons or open gameplay menus.
+5. Leave the mouse still briefly and confirm the camera does not rotate by itself.
+6. Move the mouse gently in each direction and confirm only the detached camera moves. Test arrow keys separately; they should rotate slowly.
+7. Test WASD, vertical movement, roll and FOV; these should affect only the detached camera.
+8. Press Num Delete again and confirm the HUD/minimap and normal player control are restored, the gameplay camera returns, and the player is unfrozen.
+9. Test plugin reload and confirm the camera and mouse hook are cleaned up.
+
+If the screen remains black, the camera is not restored, gameplay input leaks through, the camera moves while the mouse is still, or the player stays frozen, stop testing and capture the ViceHook log before trying again.
+
+## Known limitations
+
+- ViceHook is the only implemented host adapter.
+- VISE, modsdk and other runtime adapters are not implemented.
+- Vehicle freecam is deliberately not enabled in this first test.
+- The current implementation takes ownership of streaming focus while active and clears it on exit; it does not yet snapshot another plugin's previous focus target.
+- The mouse hook blocks low-level mouse movement, button and wheel messages for the foreground game process; a host path that bypasses WH_MOUSE_LL through raw-input delivery still requires in-game verification.
+- HUD and minimap visibility use the verified global HUD-enable and minimap-override natives and are restored on exit.
+- Player control is disabled every frame, backed by hashed control-action suppression and a separate firing guard. The final guarantee still requires live in-game validation on the exact VODKA/ViceHook combination.
+- The desktop studio, screenshot management, bookmarks, camera paths, time and weather controls are not implemented.
+- In-game behavior, native semantics and cleanup still require real-session validation.

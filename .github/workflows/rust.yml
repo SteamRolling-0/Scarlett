@@ -1,0 +1,35 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint, test and build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace
+      - name: Package game plugin
+        shell: pwsh
+        run: .\crates\scarlett-plugin-vicehook\build.ps1
+      - name: Upload experimental plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: Scarlett-ViceHook-Freecam-POC
+          path: dist/Scarlett.asi
+          if-no-files-found: error
+          retention-days: 14
