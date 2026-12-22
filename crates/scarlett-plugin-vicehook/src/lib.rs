@@ -37,7 +37,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 14";
+const BUILD: &str = "build 15";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -73,6 +73,9 @@ const INPUT_LOOK_LR: u32 = joaat("INPUT_LOOK_LR");
 const INPUT_LOOK_UD: u32 = joaat("INPUT_LOOK_UD");
 // Longest frame the camera will catch up on after a stall.
 const MAX_FRAME_SECONDS: f32 = 0.1;
+// After freecam the player stays frozen until the ground has streamed back in.
+const MIN_RELEASE_SECONDS: f32 = 0.5;
+const MAX_RELEASE_SECONDS: f32 = 5.0;
 const ROLL_SPEED_DEGREES: f32 = 24.0;
 const FOV_SPEED_DEGREES: f32 = 35.0;
 
@@ -94,6 +97,13 @@ struct CameraState {
 }
 
 static CAMERA_STATE: Mutex<Option<CameraState>> = Mutex::new(None);
+
+// A player still frozen after freecam, and how long it has been waiting.
+static PENDING_RELEASE: Mutex<Option<(Entity, f32)>> = Mutex::new(None);
+
+fn lock_release() -> std::sync::MutexGuard<'static, Option<(Entity, f32)>> {
+    PENDING_RELEASE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn lock_state() -> std::sync::MutexGuard<'static, Option<CameraState>> {
     CAMERA_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -225,7 +235,40 @@ fn cleanup(state: &mut Option<CameraState>) {
 
     if camera.player.valid() && ENTITY::DOES_ENTITY_EXIST(camera.player) {
         PLAYER::DISABLE_PLAYER_FIRING(PLAYER::GET_PLAYER_INDEX() as u64, false);
-        ENTITY::FREEZE_ENTITY_POSITION(camera.player, false);
+        *lock_release() = Some((camera.player, 0.0));
+    }
+}
+
+fn ready_to_release(waited_seconds: f32, ground_loaded: bool) -> bool {
+    waited_seconds >= MAX_RELEASE_SECONDS
+        || (waited_seconds >= MIN_RELEASE_SECONDS && ground_loaded)
+}
+
+/// Runs each tick after freecam: unfreezes the player once it is safe to.
+fn update_release(delta_seconds: f32) {
+    let mut pending = lock_release();
+    let Some((player, waited)) = pending.as_mut() else {
+        return;
+    };
+    let player = *player;
+    if !player.valid() || !ENTITY::DOES_ENTITY_EXIST(player) {
+        *pending = None;
+        return;
+    }
+    *waited += delta_seconds;
+    STREAMING::REQUEST_COLLISION_AT_COORD(ENTITY::GET_ENTITY_COORDS(player, true));
+    if ready_to_release(*waited, ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(player)) {
+        ENTITY::FREEZE_ENTITY_POSITION(player, false);
+        *pending = None;
+    }
+}
+
+/// Unfreezes at once, for when the plugin is about to stop running.
+fn release_now() {
+    if let Some((player, _)) = lock_release().take() {
+        if player.valid() && ENTITY::DOES_ENTITY_EXIST(player) {
+            ENTITY::FREEZE_ENTITY_POSITION(player, false);
+        }
     }
 }
 
@@ -283,6 +326,9 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     CAM::RENDER_SCRIPT_CAMS(true, true, 250, true, false, 0);
     ENTITY::FREEZE_ENTITY_POSITION(player, true);
     STREAMING::SET_FOCUS_POS_AND_VEL(position, Vector3::new(0.0, 0.0, 0.0));
+
+    // Freecam owns the freeze again.
+    lock_release().take();
 
     *state = Some(CameraState {
         handle: camera,
@@ -484,6 +530,7 @@ fn run_camera_loop() {
             .min(MAX_FRAME_SECONDS);
         previous_frame = now;
 
+        update_release(delta_seconds);
         update_freecam(&mut lock_state(), delta_seconds);
         vicehook::wait(0);
     }
@@ -492,6 +539,7 @@ fn run_camera_loop() {
 fn main() {
     if std::panic::catch_unwind(run_camera_loop).is_err() {
         cleanup(&mut lock_state());
+        release_now();
         vicehook::log("SCARLETT: freecam loop panicked; camera restored");
     }
 }
@@ -502,6 +550,7 @@ unsafe extern "C" fn script_entry() {
 
 unsafe extern "C" fn on_unload() {
     cleanup(&mut lock_state());
+    release_now();
     vicehook::log("SCARLETT: camera restored before plugin reload");
 }
 
@@ -562,6 +611,13 @@ mod tests {
         wrap_yaw(&mut current, &mut target);
         assert!(current.abs() < core::f32::consts::TAU);
         assert!((target - current - 0.5).abs() < 1e-5);
+    }
+    #[test]
+    fn player_is_released_when_ground_loads_or_after_the_timeout() {
+        assert!(!ready_to_release(0.1, true));
+        assert!(!ready_to_release(2.0, false));
+        assert!(ready_to_release(MIN_RELEASE_SECONDS, true));
+        assert!(ready_to_release(MAX_RELEASE_SECONDS, false));
     }
     #[test]
     fn gta_vi_camera_rotation_round_trips_in_radians() {

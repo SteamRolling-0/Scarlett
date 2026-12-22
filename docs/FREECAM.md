@@ -35,6 +35,10 @@ Arrow-key look is 12 degrees per second, Q/E roll is 24 degrees per second. Look
 
 Base movement speed is 14 game-world units per second. W/S follow camera pitch: looking down and pressing W moves the camera down, while looking up and pressing W moves it up. A/D strafing stays horizontal; Space/Ctrl remain world-vertical controls. The movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
 
+When freecam exits, the player stays frozen for at least half a second while ground collision is requested, and is released once it reports loaded or after five seconds. The player is released at once if the plugin unloads.
+
+ViceHook does not send key releases to plugins while its console is open. A key released there can keep moving the camera until it is pressed again.
+
 ## Build
 
 From the repository root on Windows with stable Rust and the MSVC target:
