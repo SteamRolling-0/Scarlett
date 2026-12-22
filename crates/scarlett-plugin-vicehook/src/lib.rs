@@ -475,7 +475,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     CAM::SET_CAM_FOV(camera.handle, camera.fov_degrees);
     STREAMING::SET_FOCUS_POS_AND_VEL(position, game_vector(velocity));
 
-    if let Some((mx, my, look_x_total, look_y_total, applied, raw)) = input_report {
+    if let Some((mx, my, look_x_total, look_y_total, applied, hook)) = input_report {
         let camera_readback = CAM::GET_CAM_ROT(camera.handle, ROT_ORDER_YXZ);
         let rendered_readback = CAM::GET_FINAL_RENDERED_CAM_ROT(ROT_ORDER_YXZ);
         // ViceHook's Vector3 is packed; copy fields to aligned scalars before formatting.
