@@ -1,0 +1,9 @@
+[package]
+name = "scarlett-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scarlett-core = { path = "../scarlett-core" }
+thiserror.workspace = true
