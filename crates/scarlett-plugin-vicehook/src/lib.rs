@@ -60,17 +60,21 @@ struct LowLevelMouseData { point:WinPoint, mouse_data:u32, flags:u32, time:u32, 
 struct WinMessage { hwnd:*mut c_void, message:u32, w_param:usize, l_param:isize, time:u32, point:WinPoint, private:u32 }
 type LowLevelMouseProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
 
+#[link(name="kernel32")]
+extern "system" {
+    fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThreadId() -> u32;
+}
+
 #[link(name="user32")]
 extern "system" {
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(window:*mut c_void, process_id:*mut u32) -> u32;
-    fn GetCurrentProcessId() -> u32;
     fn GetCursorPos(point:*mut WinPoint) -> i32;
     fn GetClipCursor(rect:*mut WinRect) -> i32;
     fn SetWindowsHookExW(hook_id:i32, proc:Option<LowLevelMouseProc>, module:*mut c_void, thread_id:u32) -> *mut c_void;
     fn CallNextHookEx(hook:*mut c_void, code:i32, w_param:usize, l_param:isize) -> isize;
     fn UnhookWindowsHookEx(hook:*mut c_void) -> i32;
-    fn GetCurrentThreadId() -> u32;
     fn PeekMessageW(message:*mut WinMessage, window:*mut c_void, min:u32, max:u32, remove:u32) -> i32;
     fn GetMessageW(message:*mut WinMessage, window:*mut c_void, min:u32, max:u32) -> i32;
     fn TranslateMessage(message:*const WinMessage) -> i32;
