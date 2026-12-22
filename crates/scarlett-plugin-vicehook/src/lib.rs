@@ -122,6 +122,7 @@ static MOUSE_LAST_X: AtomicI32 = AtomicI32::new(0);
 static MOUSE_LAST_Y: AtomicI32 = AtomicI32::new(0);
 static MOUSE_LAST_VALID: AtomicBool = AtomicBool::new(false);
 static MOUSE_LAST_PINNED: AtomicBool = AtomicBool::new(false);
+static MOUSE_CURSOR_PINNED: AtomicBool = AtomicBool::new(false);
 // Window/process and cursor state is refreshed once per game tick. The low-level
 // hook callback uses only cached state and atomics; it does not call Win32 APIs.
 static MOUSE_GAME_FOREGROUND: AtomicBool = AtomicBool::new(false);
@@ -197,20 +198,15 @@ fn key_axis(positive: u32, negative: u32) -> f32 {
 }
 
 
-fn mouse_cursor_is_held() -> bool {
+fn cursor_is_hidden() -> bool {
     unsafe {
-        let mut clip = WinRect::default();
-        let pinned = GetClipCursor(&mut clip) != 0
-            && clip.right - clip.left <= 4
-            && clip.bottom - clip.top <= 4;
         let mut info = WinCursorInfo {
             size: core::mem::size_of::<WinCursorInfo>() as u32,
             flags: 0,
             cursor: core::ptr::null_mut(),
             position: WinPoint::default(),
         };
-        let hidden = GetCursorInfo(&mut info) != 0 && info.flags & 1 == 0;
-        pinned || hidden
+        GetCursorInfo(&mut info) != 0 && info.flags & 1 == 0
     }
 }
 
@@ -232,14 +228,19 @@ fn refresh_mouse_context() {
             return;
         }
 
-        let held = mouse_cursor_is_held();
+        let mut clip = WinRect::default();
+        let pinned = GetClipCursor(&mut clip) != 0
+            && clip.right - clip.left <= 4
+            && clip.bottom - clip.top <= 4;
+        let held = pinned || cursor_is_hidden();
         let was_held = MOUSE_LAST_PINNED.swap(held, Ordering::Relaxed);
+        MOUSE_CURSOR_PINNED.store(pinned, Ordering::Release);
         MOUSE_CURSOR_HELD.store(held, Ordering::Release);
         if was_held != held {
             MOUSE_LAST_VALID.store(false, Ordering::Relaxed);
         }
 
-        if held {
+        if pinned {
             let mut cursor = WinPoint::default();
             if GetCursorPos(&mut cursor) != 0 {
                 MOUSE_CURSOR_CENTER_X.store(cursor.x, Ordering::Relaxed);
@@ -284,17 +285,20 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, w_param: usize, l_param: is
         if message == WM_MOUSEMOVE {
             let event = unsafe { &*(l_param as *const LowLevelMouseData) };
 
-            if MOUSE_CURSOR_HELD.load(Ordering::Acquire) {
-                // Compatibility layers can synthesize movement while pinning the
-                // cursor. Those events carry real mouse deltas and must be read.
+            if MOUSE_CURSOR_PINNED.load(Ordering::Acquire) {
+                // A pinned cursor stays at a fixed lock point, so each host
+                // event is a relative offset from that point.
                 if MOUSE_CURSOR_CENTER_VALID.load(Ordering::Acquire) {
                     let dx = event.point.x - MOUSE_CURSOR_CENTER_X.load(Ordering::Relaxed);
                     let dy = event.point.y - MOUSE_CURSOR_CENTER_Y.load(Ordering::Relaxed);
                     add_mouse_delta(dx, dy);
                 }
-            } else if event.flags & LLMHF_INJECTED == 0 {
-                // With an unpinned cursor, compare successive physical event
-                // positions. Synthetic SetCursorPos warps are ignored.
+            } else if MOUSE_CURSOR_HELD.load(Ordering::Acquire)
+                || event.flags & LLMHF_INJECTED == 0
+            {
+                // Hidden-but-unpinned hosts may inject actual mouse events. Use
+                // consecutive points in that mode; only ignore injected events
+                // when the cursor is visible and unpinned (likely a warp).
                 let had_previous = MOUSE_LAST_VALID.swap(true, Ordering::Relaxed);
                 let old_x = MOUSE_LAST_X.swap(event.point.x, Ordering::Relaxed);
                 let old_y = MOUSE_LAST_Y.swap(event.point.y, Ordering::Relaxed);
@@ -356,6 +360,7 @@ fn stop_mouse_hook() {
     MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Release);
     MOUSE_GAME_FOREGROUND.store(false, Ordering::Release);
     MOUSE_CURSOR_HELD.store(false, Ordering::Relaxed);
+    MOUSE_CURSOR_PINNED.store(false, Ordering::Relaxed);
     MOUSE_CURSOR_CENTER_VALID.store(false, Ordering::Relaxed);
     let id = MOUSE_HOOK_THREAD_ID.load(Ordering::Relaxed);
     if id != 0 { unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) }; }
