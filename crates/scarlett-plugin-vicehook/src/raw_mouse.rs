@@ -22,6 +22,9 @@ const HWND_MESSAGE: isize = -3;
 const MAX_DEVICES: usize = 16;
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point { x: i32, y: i32 }
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Device { usage_page: u16, usage: u16, flags: u32, target: *mut c_void }
 #[repr(C)]
@@ -43,7 +46,9 @@ extern "system" {
 
 #[link(name = "user32")]
 extern "system" {
-    fn GetForegroundWindow() -> *mut c_void;
+    fn GetCursorPos(point: *mut Point) -> i32;
+    fn WindowFromPoint(point: Point) -> *mut c_void;
+    fn GetAncestor(window: *mut c_void, flags: u32) -> *mut c_void;
     fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
     fn CreateWindowExW(
         ex_style: u32, class: *const u16, name: *const u16, style: u32,
@@ -61,12 +66,31 @@ extern "system" {
 
 static DELTA_X: AtomicI32 = AtomicI32::new(0);
 static DELTA_Y: AtomicI32 = AtomicI32::new(0);
+static RAW_MESSAGES: AtomicU32 = AtomicU32::new(0);
+static RAW_ACCEPTED: AtomicU32 = AtomicU32::new(0);
+static RAW_READ_ERRORS: AtomicU32 = AtomicU32::new(0);
+static RAW_NON_MOUSE: AtomicU32 = AtomicU32::new(0);
+static RAW_ABSOLUTE: AtomicU32 = AtomicU32::new(0);
+static RAW_OUTSIDE_GAME: AtomicU32 = AtomicU32::new(0);
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// Movement in mouse counts since the last call.
 pub fn take() -> (i32, i32) {
     (DELTA_X.swap(0, Ordering::Relaxed), DELTA_Y.swap(0, Ordering::Relaxed))
+}
+
+/// Raw-input health counters since the last call: messages, accepted packets,
+/// read errors, non-mouse packets, absolute packets and packets outside the game.
+pub fn take_diagnostics() -> (u32, u32, u32, u32, u32, u32) {
+    (
+        RAW_MESSAGES.swap(0, Ordering::Relaxed),
+        RAW_ACCEPTED.swap(0, Ordering::Relaxed),
+        RAW_READ_ERRORS.swap(0, Ordering::Relaxed),
+        RAW_NON_MOUSE.swap(0, Ordering::Relaxed),
+        RAW_ABSOLUTE.swap(0, Ordering::Relaxed),
+        RAW_OUTSIDE_GAME.swap(0, Ordering::Relaxed),
+    )
 }
 
 /// Starts listening. Returns false if Windows refused the registration.
@@ -121,17 +145,31 @@ fn register(device: &Device) -> bool {
     unsafe { RegisterRawInputDevices(device, 1, core::mem::size_of::<Device>() as u32) != 0 }
 }
 
-fn game_has_focus() -> bool {
+// RIDEV_INPUTSINK deliberately delivers input even when another window is
+// foreground. Do not reject that input merely because the launcher/overlay is
+// the foreground window; instead accept it only while the pointer is over a
+// window belonging to the game process.
+fn cursor_over_game() -> bool {
     unsafe {
-        let window = GetForegroundWindow();
+        let mut point = Point::default();
+        if GetCursorPos(&mut point) == 0 {
+            return false;
+        }
+        let under_pointer = WindowFromPoint(point);
+        if under_pointer.is_null() {
+            return false;
+        }
+        // GA_ROOT = 2: normalize child-window hits to the owning top-level window.
+        let root = GetAncestor(under_pointer, 2);
+        let window = if root.is_null() { under_pointer } else { root };
         let mut process_id = 0;
-        !window.is_null()
-            && GetWindowThreadProcessId(window, &mut process_id) != 0
+        GetWindowThreadProcessId(window, &mut process_id) != 0
             && process_id == GetCurrentProcessId()
     }
 }
 
 fn read(handle: *mut c_void) {
+    RAW_MESSAGES.fetch_add(1, Ordering::Relaxed);
     let mut input: Input = unsafe { core::mem::zeroed() };
     let mut size = core::mem::size_of::<Input>() as u32;
     let copied = unsafe {
@@ -140,13 +178,23 @@ fn read(handle: *mut c_void) {
             core::mem::size_of::<Header>() as u32,
         )
     };
-    if copied == u32::MAX
-        || input.header.kind != RIM_TYPEMOUSE
-        || input.mouse.flags & MOUSE_MOVE_ABSOLUTE != 0
-        || !game_has_focus()
-    {
+    if copied == u32::MAX || copied < core::mem::size_of::<Input>() as u32 {
+        RAW_READ_ERRORS.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    if input.header.kind != RIM_TYPEMOUSE {
+        RAW_NON_MOUSE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if input.mouse.flags & MOUSE_MOVE_ABSOLUTE != 0 {
+        RAW_ABSOLUTE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !cursor_over_game() {
+        RAW_OUTSIDE_GAME.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    RAW_ACCEPTED.fetch_add(1, Ordering::Relaxed);
     DELTA_X.fetch_add(input.mouse.x, Ordering::Relaxed);
     DELTA_Y.fetch_add(input.mouse.y, Ordering::Relaxed);
 }
