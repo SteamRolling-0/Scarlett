@@ -17,7 +17,6 @@ const GWLP_WNDPROC: i32 = -4;
 const GA_ROOT: u32 = 2;
 const USAGE_PAGE_GENERIC: u16 = 1;
 const USAGE_MOUSE: u16 = 2;
-const MAX_CLASS_CHARS: usize = 128;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -63,7 +62,6 @@ extern "system" {
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
     fn GetAncestor(window: *mut c_void, flags: u32) -> *mut c_void;
-    fn GetClassNameW(window: *mut c_void, class_name: *mut u16, max_count: i32) -> i32;
     fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
     fn GetRegisteredRawInputDevices(devices: *mut RawInputDevice, count: *mut u32, size: u32) -> u32;
     fn GetRawInputData(input: *mut c_void, command: u32, data: *mut c_void, size: *mut u32, header_size: u32) -> u32;
@@ -76,6 +74,7 @@ static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RAW_READY: AtomicBool = AtomicBool::new(false);
 static GAME_FOREGROUND: AtomicBool = AtomicBool::new(false);
 static GAME_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static INPUT_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static PREVIOUS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static LEGACY_FALLBACK: AtomicBool = AtomicBool::new(false);
 static LAST_LEGACY_X: AtomicI32 = AtomicI32::new(i32::MIN);
@@ -116,13 +115,28 @@ pub fn start() -> bool {
     }
 
     unsafe {
-        let mut target = core::ptr::null_mut();
+        let class_name: Vec<u16> = "sgaWindowClass"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let game_window = FindWindowW(class_name.as_ptr(), core::ptr::null());
+        let mut game_pid = 0u32;
+        if game_window.is_null()
+            || GetWindowThreadProcessId(game_window, &mut game_pid) == 0
+            || game_pid != GetCurrentProcessId()
+        {
+            vicehook::log("SCARLETT: could not find GTA VI sgaWindowClass in this process");
+            return false;
+        }
+
+        let mut input_window = core::ptr::null_mut();
         let mut has_mouse_registration = false;
         let mut count = 0u32;
         let device_size = core::mem::size_of::<RawInputDevice>() as u32;
         let queried = GetRegisteredRawInputDevices(core::ptr::null_mut(), &mut count, device_size);
 
-        // Inspect the existing registration if available, but never replace it.
+        // Subclass the actual existing Raw Input target when it belongs to the
+        // game process. Some layers use a different HWND than the render window.
         if queried != u32::MAX && count > 0 && count <= 64 {
             let mut devices = vec![
                 RawInputDevice {
@@ -148,63 +162,35 @@ pub fn start() -> bool {
                     if GetWindowThreadProcessId(device.target, &mut pid) != 0
                         && pid == GetCurrentProcessId()
                     {
-                        let mut class_name = [0u16; MAX_CLASS_CHARS];
-                        let len = GetClassNameW(
-                            device.target,
-                            class_name.as_mut_ptr(),
-                            class_name.len() as i32,
-                        );
-                        if len > 0
-                            && String::from_utf16_lossy(&class_name[..len as usize])
-                                .eq_ignore_ascii_case("sgaWindowClass")
-                        {
-                            target = device.target;
-                            break;
-                        }
+                        input_window = device.target;
+                        break;
                     }
                 }
             }
         }
 
-        if target.is_null() {
-            // A null registration target routes WM_INPUT to the focused window.
-            // If no mouse Raw Input registration exists, WM_MOUSEMOVE is the
-            // fallback for compatibility paths that still emit legacy messages.
-            let class_name: Vec<u16> = "sgaWindowClass"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let candidate = FindWindowW(class_name.as_ptr(), core::ptr::null());
-            let mut pid = 0u32;
-            if !candidate.is_null()
-                && GetWindowThreadProcessId(candidate, &mut pid) != 0
-                && pid == GetCurrentProcessId()
-            {
-                target = candidate;
-            }
-            LEGACY_FALLBACK.store(!has_mouse_registration, Ordering::Release);
-        } else {
-            LEGACY_FALLBACK.store(false, Ordering::Release);
+        // A null Raw Input target receives WM_INPUT in the focused game
+        // window. Without any Raw Input mouse registration, use WM_MOUSEMOVE.
+        if input_window.is_null() {
+            input_window = game_window;
         }
+        LEGACY_FALLBACK.store(!has_mouse_registration, Ordering::Release);
 
-        if target.is_null() {
-            vicehook::log("SCARLETT: GTA VI game window could not be found for mouse input capture");
-            return false;
-        }
-
-        let previous = GetWindowLongPtrW(target, GWLP_WNDPROC);
+        let previous = GetWindowLongPtrW(input_window, GWLP_WNDPROC);
         if previous == 0 {
             vicehook::log("SCARLETT: could not read the GTA VI window procedure");
             return false;
         }
 
-        GAME_WINDOW.store(target, Ordering::Release);
+        GAME_WINDOW.store(game_window, Ordering::Release);
+        INPUT_WINDOW.store(input_window, Ordering::Release);
         PREVIOUS_WNDPROC.store(previous, Ordering::Release);
-        let installed = SetWindowLongPtrW(target, GWLP_WNDPROC, raw_window_proc as *const () as isize);
+        let installed = SetWindowLongPtrW(input_window, GWLP_WNDPROC, raw_window_proc as *const () as isize);
         if installed == 0 {
             GAME_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
+            INPUT_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
             PREVIOUS_WNDPROC.store(0, Ordering::Release);
-            vicehook::log("SCARLETT: could not subclass the GTA VI window procedure");
+            vicehook::log("SCARLETT: could not subclass the game's mouse-input window procedure");
             return false;
         }
 
@@ -212,7 +198,7 @@ pub fn start() -> bool {
         // another layer changed the window proc between the read and write.
         PREVIOUS_WNDPROC.store(installed, Ordering::Release);
         RAW_READY.store(true, Ordering::Release);
-        vicehook::log("SCARLETT: attached to GTA VI window Raw Input procedure");
+        vicehook::log("SCARLETT: attached to GTA VI mouse-input window procedure");
         true
     }
 }
@@ -222,14 +208,15 @@ pub fn stop() {
     GAME_FOREGROUND.store(false, Ordering::Release);
 
     unsafe {
-        let window = GAME_WINDOW.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let input_window = INPUT_WINDOW.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        GAME_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
         let previous = PREVIOUS_WNDPROC.swap(0, Ordering::AcqRel);
-        if !window.is_null() && previous != 0 {
-            let current = GetWindowLongPtrW(window, GWLP_WNDPROC);
+        if !input_window.is_null() && previous != 0 {
+            let current = GetWindowLongPtrW(input_window, GWLP_WNDPROC);
             let ours = raw_window_proc as *const () as isize;
             // Do not overwrite a different plugin's later subclass.
             if current == ours {
-                SetWindowLongPtrW(window, GWLP_WNDPROC, previous);
+                SetWindowLongPtrW(input_window, GWLP_WNDPROC, previous);
             }
         }
     }
