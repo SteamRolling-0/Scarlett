@@ -1,0 +1,12 @@
+/target/
+**/target/
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
