@@ -90,6 +90,10 @@ static GAME_FOREGROUND: AtomicBool = AtomicBool::new(false);
 static GAME_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static INPUT_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static PREVIOUS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+// Keyboard messages normally go to the focused game window, which can differ
+// from the HWND registered as the game's Raw Input mouse target.
+static KEYBOARD_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static PREVIOUS_KEYBOARD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static LEGACY_FALLBACK: AtomicBool = AtomicBool::new(false);
 static LAST_LEGACY_X: AtomicI32 = AtomicI32::new(i32::MIN);
 static LAST_LEGACY_Y: AtomicI32 = AtomicI32::new(i32::MIN);
@@ -209,6 +213,35 @@ pub fn start() -> bool {
         // Preserve the exact procedure returned by SetWindowLongPtr in case
         // another layer changed the window proc between the read and write.
         PREVIOUS_WNDPROC.store(installed, Ordering::Release);
+
+        // The registered mouse Raw Input target is not guaranteed to be the
+        // window that receives normal keyboard messages. Tap the game window
+        // too when those HWNDs differ, without changing its input delivery.
+        if game_window != input_window {
+            let already_hooked = KEYBOARD_WINDOW.load(Ordering::Acquire);
+            if already_hooked != game_window || IsWindow(already_hooked) == 0 {
+                let key_previous = GetWindowLongPtrW(game_window, GWLP_WNDPROC);
+                if key_previous == 0 {
+                    vicehook::log("SCARLETT: could not read the game's keyboard window procedure");
+                } else {
+                    let key_installed = SetWindowLongPtrW(
+                        game_window,
+                        GWLP_WNDPROC,
+                        keyboard_window_proc as *const () as isize,
+                    );
+                    if key_installed == 0 {
+                        vicehook::log("SCARLETT: could not attach the game's keyboard window procedure");
+                    } else {
+                        PREVIOUS_KEYBOARD_WNDPROC.store(key_installed, Ordering::Release);
+                        KEYBOARD_WINDOW.store(game_window, Ordering::Release);
+                    }
+                }
+            }
+        } else {
+            KEYBOARD_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
+            PREVIOUS_KEYBOARD_WNDPROC.store(0, Ordering::Release);
+        }
+
         RAW_READY.store(true, Ordering::Release);
         vicehook::log("SCARLETT: attached to GTA VI mouse-input window procedure");
         true
@@ -223,6 +256,34 @@ pub fn stop() {
     RAW_READY.store(false, Ordering::Release);
     NUMPAD_ENTER_PRESSED.store(false, Ordering::Release);
     take();
+
+    // Restore the separate keyboard-window hook first, when it is still ours.
+    let keyboard_window = KEYBOARD_WINDOW.load(Ordering::Acquire);
+    if !keyboard_window.is_null() {
+        let ours = keyboard_window_proc as *const () as isize;
+        unsafe {
+            if IsWindow(keyboard_window) == 0 {
+                KEYBOARD_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
+                PREVIOUS_KEYBOARD_WNDPROC.store(0, Ordering::Release);
+            } else if GetWindowLongPtrW(keyboard_window, GWLP_WNDPROC) != ours {
+                // Another plugin is above us and may still call our procedure.
+                let mut module = core::ptr::null_mut();
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    ours as *const c_void,
+                    &mut module,
+                );
+            } else {
+                SetWindowLongPtrW(
+                    keyboard_window,
+                    GWLP_WNDPROC,
+                    PREVIOUS_KEYBOARD_WNDPROC.load(Ordering::Acquire),
+                );
+                KEYBOARD_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
+                PREVIOUS_KEYBOARD_WNDPROC.store(0, Ordering::Release);
+            }
+        }
+    }
 
     let input_window = INPUT_WINDOW.load(Ordering::Acquire);
     if input_window.is_null() {
@@ -241,12 +302,13 @@ pub fn stop() {
             );
             return;
         }
-        SetWindowLongPtrW(input_window, GWLP_WNDPROC, PREVIOUS_WNDPROC.load(Ordering::Acquire));
+        if IsWindow(input_window) != 0 {
+            SetWindowLongPtrW(input_window, GWLP_WNDPROC, PREVIOUS_WNDPROC.load(Ordering::Acquire));
+        }
     }
     INPUT_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
     GAME_WINDOW.store(core::ptr::null_mut(), Ordering::Release);
 }
-
 pub fn set_capture_active(active: bool) {
     take();
     NUMPAD_ENTER_PRESSED.store(false, Ordering::Release);
@@ -313,6 +375,25 @@ unsafe fn read_raw_input(handle: *mut c_void) {
     }
 
     add_delta(input.mouse.last_x, input.mouse.last_y);
+}
+
+unsafe extern "system" fn keyboard_window_proc(
+    window: *mut c_void,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    if is_numpad_enter_keydown(message, w_param, l_param) {
+        NUMPAD_ENTER_PRESSED.store(true, Ordering::Release);
+    }
+
+    let previous = PREVIOUS_KEYBOARD_WNDPROC.load(Ordering::Acquire);
+    if previous != 0 {
+        let proc: WindowProc = unsafe { core::mem::transmute(previous) };
+        unsafe { CallWindowProcW(Some(proc), window, message, w_param, l_param) }
+    } else {
+        0
+    }
 }
 
 unsafe extern "system" fn raw_window_proc(
