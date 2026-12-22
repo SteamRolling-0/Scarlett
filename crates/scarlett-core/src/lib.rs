@@ -43,7 +43,7 @@ impl Default for CameraPose {
         Self {
             position: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
             orientation: EulerAngles { yaw: 0.0, pitch: 0.0, roll: 0.0 },
-            vertical_fov_radians: 1.047_197_6,
+            vertical_fov_radians: std::f32::consts::FRAC_PI_3,
         }
     }
 }
