@@ -236,7 +236,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         rotation_radians,
         fov_degrees,
         true,
-        ROT_ORDER_ZYX,
+        ROT_ORDER_YXZ,
     );
     if camera <= 0 || !CAM::DOES_CAM_EXIST(camera) {
         vicehook::notify("SCARLETT: scripted camera creation failed");
@@ -468,13 +468,13 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     let rotation = pose_rotation_to_native(camera.pose.orientation);
     let position = game_vector(position);
     CAM::SET_CAM_COORD(camera.handle, position, false);
-    CAM::SET_CAM_ROT(camera.handle, rotation, ROT_ORDER_ZYX, false);
+    CAM::SET_CAM_ROT(camera.handle, rotation, ROT_ORDER_YXZ, false);
     CAM::SET_CAM_FOV(camera.handle, camera.fov_degrees);
     STREAMING::SET_FOCUS_POS_AND_VEL(position, game_vector(velocity));
 
     if let Some((mx, my, look_x_total, look_y_total, applied, raw)) = input_report {
-        let camera_readback = CAM::GET_CAM_ROT(camera.handle, ROT_ORDER_ZYX);
-        let rendered_readback = CAM::GET_FINAL_RENDERED_CAM_ROT(ROT_ORDER_ZYX);
+        let camera_readback = CAM::GET_CAM_ROT(camera.handle, ROT_ORDER_YXZ);
+        let rendered_readback = CAM::GET_FINAL_RENDERED_CAM_ROT(ROT_ORDER_YXZ);
         vicehook::log(&format!(
             "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({:.4},{:.4},{:.4}) cam_readback_rad=({:.4},{:.4},{:.4}) rendered_rad=({:.4},{:.4},{:.4}) raw={} accepted={} errors={} non_mouse={} absolute={} outside={}",
             applied.0, applied.1,
