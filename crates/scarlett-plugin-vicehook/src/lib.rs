@@ -5,7 +5,7 @@ use scarlett_camera::{translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
 use std::sync::Mutex;
 use std::time::Instant;
-use vicehook::natives::{CAM, ENTITY, PED, PLAYER, STREAMING};
+use vicehook::natives::{CAM, ENTITY, PAD, PED, PLAYER, STREAMING};
 use vicehook::{sys, Entity, HMODULE, Vector3};
 
 const VK_SHIFT: u32 = 0x10;
@@ -25,9 +25,12 @@ const VK_W: u32 = 0x57;
 const VK_Z: u32 = 0x5A;
 const VK_F7: u32 = 0x76;
 const ROT_ORDER_ZYX: i32 = 2;
+const LOOK_LR_CONTROL: i32 = 1;
+const LOOK_UD_CONTROL: i32 = 2;
 const BASE_SPEED: f32 = 14.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
 const LOOK_SPEED_DEGREES: f32 = 80.0;
+const MOUSE_LOOK_SENSITIVITY_DEGREES: f32 = 7.5;
 const ROLL_SPEED_DEGREES: f32 = 55.0;
 const FOV_SPEED_DEGREES: f32 = 35.0;
 const CONTROL_KEYS: [u32; 15] = [
@@ -74,6 +77,24 @@ fn key_axis(positive: u32, negative: u32) -> f32 {
     let positive_value = if vicehook::key_down(positive) { 1.0 } else { 0.0 };
     let negative_value = if vicehook::key_down(negative) { 1.0 } else { 0.0 };
     positive_value - negative_value
+}
+
+fn apply_mouse_look(orientation: &mut EulerAngles, horizontal: f32, vertical: f32) {
+    // LOOK_LR / LOOK_UD are per-frame input values, not rates. Do not multiply
+    // them by delta_seconds: doing so makes mouse sensitivity change with FPS.
+    let horizontal = if horizontal.is_finite() {
+        horizontal.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let vertical = if vertical.is_finite() {
+        vertical.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let sensitivity = MOUSE_LOOK_SENSITIVITY_DEGREES.to_radians();
+    orientation.yaw -= horizontal * sensitivity;
+    orientation.pitch -= vertical * sensitivity;
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
@@ -194,6 +215,14 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
+    // Read the game's configured look axes before disabling them. This keeps
+    // the user's mouse sensitivity/input path while preventing the gameplay
+    // camera from moving underneath SCARLETT's scripted camera.
+    let mouse_look_x = PAD::GET_CONTROL_NORMAL(0, LOOK_LR_CONTROL);
+    let mouse_look_y = PAD::GET_CONTROL_NORMAL(0, LOOK_UD_CONTROL);
+    PAD::DISABLE_CONTROL_ACTION(0, LOOK_LR_CONTROL, true);
+    PAD::DISABLE_CONTROL_ACTION(0, LOOK_UD_CONTROL, true);
+
     let Some(camera) = state.as_mut() else {
         return;
     };
@@ -211,6 +240,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if vicehook::key_down(VK_RIGHT) {
         camera.pose.orientation.yaw -= look_step;
     }
+
+    apply_mouse_look(&mut camera.pose.orientation, mouse_look_x, mouse_look_y);
 
     let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds;
     if vicehook::key_down(VK_Q) {
@@ -321,4 +352,37 @@ pub unsafe extern "system" fn DllMain(
         _ => {}
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_look_uses_native_axis_directions() {
+        let mut orientation = EulerAngles {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+        };
+
+        apply_mouse_look(&mut orientation, 1.0, 1.0);
+
+        assert!(orientation.yaw < 0.0);
+        assert!(orientation.pitch < 0.0);
+    }
+
+    #[test]
+    fn mouse_look_ignores_non_finite_input_and_clamps_axes() {
+        let mut orientation = EulerAngles {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+        };
+
+        apply_mouse_look(&mut orientation, f32::NAN, 4.0);
+
+        assert_eq!(orientation.yaw, 0.0);
+        assert!((orientation.pitch + MOUSE_LOOK_SENSITIVITY_DEGREES.to_radians()).abs() < 1e-6);
+    }
 }
