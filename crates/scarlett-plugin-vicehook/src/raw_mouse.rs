@@ -9,6 +9,12 @@ use core::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, Ordering};
 
 const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const VK_RETURN: usize = 0x0D;
+const NUMPAD_ENTER_SCAN_CODE: u32 = 0x1C;
+const LPARAM_EXTENDED_KEY: u32 = 1 << 24;
+const LPARAM_PREVIOUS_DOWN: u32 = 1 << 30;
 const WM_INPUT: u32 = 0x00FF;
 const RID_INPUT: u32 = 0x1000_0003;
 const RIM_TYPEMOUSE: u32 = 0;
@@ -90,6 +96,21 @@ static LAST_LEGACY_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 
 static DELTA_X: AtomicI32 = AtomicI32::new(0);
 static DELTA_Y: AtomicI32 = AtomicI32::new(0);
+static NUMPAD_ENTER_PRESSED: AtomicBool = AtomicBool::new(false);
+
+fn is_numpad_enter_keydown(message: u32, w_param: usize, l_param: isize) -> bool {
+    let bits = l_param as u32;
+    (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
+        && w_param == VK_RETURN
+        && ((bits >> 16) & 0xFF) == NUMPAD_ENTER_SCAN_CODE
+        && bits & LPARAM_EXTENDED_KEY != 0
+        && bits & LPARAM_PREVIOUS_DOWN == 0
+}
+
+/// Consume a keypad Enter press observed from the game's actual Windows key message.
+pub fn take_numpad_enter_pressed() -> bool {
+    NUMPAD_ENTER_PRESSED.swap(false, Ordering::AcqRel)
+}
 
 pub fn take() -> (i32, i32) {
     (DELTA_X.swap(0, Ordering::Relaxed), DELTA_Y.swap(0, Ordering::Relaxed))
@@ -97,6 +118,7 @@ pub fn take() -> (i32, i32) {
 
 /// Attach to the HWND that the game itself registered for mouse Raw Input.
 pub fn start() -> bool {
+    NUMPAD_ENTER_PRESSED.store(false, Ordering::Release);
     // Still hooked from before (see `stop`): never hook the same window twice.
     let hooked = INPUT_WINDOW.load(Ordering::Acquire);
     if !hooked.is_null() && unsafe { IsWindow(hooked) } != 0 {
@@ -199,6 +221,7 @@ pub fn stop() {
     CAPTURE_ACTIVE.store(false, Ordering::Release);
     GAME_FOREGROUND.store(false, Ordering::Release);
     RAW_READY.store(false, Ordering::Release);
+    NUMPAD_ENTER_PRESSED.store(false, Ordering::Release);
     take();
 
     let input_window = INPUT_WINDOW.load(Ordering::Acquire);
@@ -226,6 +249,7 @@ pub fn stop() {
 
 pub fn set_capture_active(active: bool) {
     take();
+    NUMPAD_ENTER_PRESSED.store(false, Ordering::Release);
     LAST_LEGACY_X.store(i32::MIN, Ordering::Relaxed);
     LAST_LEGACY_Y.store(i32::MIN, Ordering::Relaxed);
     CAPTURE_ACTIVE.store(active && RAW_READY.load(Ordering::Acquire), Ordering::Release);
@@ -297,6 +321,10 @@ unsafe extern "system" fn raw_window_proc(
     w_param: usize,
     l_param: isize,
 ) -> isize {
+    if is_numpad_enter_keydown(message, w_param, l_param) {
+        NUMPAD_ENTER_PRESSED.store(true, Ordering::Release);
+    }
+
     if message == WM_INPUT {
         unsafe { read_raw_input(l_param as *mut c_void) };
     } else if message == WM_MOUSEMOVE
@@ -326,6 +354,21 @@ unsafe extern "system" fn raw_window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keypad_enter_uses_extended_win32_key_message_not_plain_enter() {
+        let keypad_enter = ((NUMPAD_ENTER_SCAN_CODE << 16) | LPARAM_EXTENDED_KEY) as isize;
+        let main_enter = (NUMPAD_ENTER_SCAN_CODE << 16) as isize;
+        assert!(is_numpad_enter_keydown(WM_KEYDOWN, VK_RETURN, keypad_enter));
+        assert!(is_numpad_enter_keydown(WM_SYSKEYDOWN, VK_RETURN, keypad_enter));
+        assert!(!is_numpad_enter_keydown(WM_KEYDOWN, VK_RETURN, main_enter));
+        assert!(!is_numpad_enter_keydown(
+            WM_KEYDOWN,
+            VK_RETURN,
+            keypad_enter | LPARAM_PREVIOUS_DOWN as isize,
+        ));
+        assert!(!is_numpad_enter_keydown(WM_KEYDOWN, 0x70, keypad_enter));
+    }
 
     #[test]
     fn mouse_delta_accumulates_and_clamps() {
