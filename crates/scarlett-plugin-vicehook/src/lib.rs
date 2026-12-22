@@ -29,7 +29,7 @@ const VK_Z: u32 = 0x5A;
 const VK_NUMPAD_DECIMAL: u32 = 0x6E;
 const VK_DELETE: u32 = 0x2E;
 const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
-const ROT_ORDER_ZYX: i32 = 2;
+const ROT_ORDER_YXZ: i32 = 2;
 const BASE_SPEED: f32 = 14.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
 const LOOK_SPEED_DEGREES: f32 = 10.0;
@@ -165,6 +165,15 @@ fn mouse_counts_to_radians(x: i32, y: i32) -> (f32, f32) {
     (x as f32 * MOUSE_RADIANS_PER_COUNT, y as f32 * MOUSE_RADIANS_PER_COUNT)
 }
 
+/// GTA VI 1.0.2.1 camera rotation natives exchange radians, not degrees.
+fn native_rotation_to_pose(rotation: Vector3) -> EulerAngles {
+    EulerAngles { yaw: rotation.z, pitch: rotation.x, roll: rotation.y }
+}
+
+fn pose_rotation_to_native(orientation: EulerAngles) -> Vector3 {
+    Vector3::new(orientation.pitch, orientation.roll, orientation.yaw)
+}
+
 fn apply_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: f32) {
     if yaw_delta.is_finite() {
         orientation.yaw -= yaw_delta;
@@ -213,9 +222,8 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     }
 
     let position = CAM::GET_GAMEPLAY_CAM_COORD();
-    // The GTA VI camera native catalogue and ViceHook's own code use degrees
-    // for camera Euler angles. Keep native values unchanged at the ABI.
-    let rotation_degrees = CAM::GET_GAMEPLAY_CAM_ROT(ROT_ORDER_ZYX);
+    // GTA VI 1.0.2.1 returns camera Euler angles in radians.
+    let rotation_radians = CAM::GET_GAMEPLAY_CAM_ROT(ROT_ORDER_YXZ);
     let fov_degrees = CAM::GET_GAMEPLAY_CAM_FOV();
     if !fov_degrees.is_finite() || !(1.0..=179.0).contains(&fov_degrees) {
         vicehook::notify("SCARLETT: invalid gameplay camera FOV");
@@ -225,7 +233,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     let camera = CAM::CREATE_CAMERA_WITH_PARAMS(
         joaat("DEFAULT_SCRIPTED_CAMERA"),
         position,
-        rotation_degrees,
+        rotation_radians,
         fov_degrees,
         true,
         ROT_ORDER_ZYX,
@@ -235,13 +243,10 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         return;
     }
 
-    let pitch = rotation_degrees.x.to_radians();
-    let roll = rotation_degrees.y.to_radians();
-    let yaw = rotation_degrees.z.to_radians();
     let world_position = world_vector(position);
     let pose = CameraPose {
         position: world_position,
-        orientation: EulerAngles { yaw, pitch, roll },
+        orientation: native_rotation_to_pose(rotation_radians),
         vertical_fov_radians: fov_degrees.to_radians(),
     };
 
@@ -460,11 +465,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     };
     camera.previous_position = position;
 
-    let rotation = Vector3::new(
-        camera.pose.orientation.pitch.to_degrees(),
-        camera.pose.orientation.roll.to_degrees(),
-        camera.pose.orientation.yaw.to_degrees(),
-    );
+    let rotation = pose_rotation_to_native(camera.pose.orientation);
     let position = game_vector(position);
     CAM::SET_CAM_COORD(camera.handle, position, false);
     CAM::SET_CAM_ROT(camera.handle, rotation, ROT_ORDER_ZYX, false);
@@ -475,7 +476,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         let camera_readback = CAM::GET_CAM_ROT(camera.handle, ROT_ORDER_ZYX);
         let rendered_readback = CAM::GET_FINAL_RENDERED_CAM_ROT(ROT_ORDER_ZYX);
         vicehook::log(&format!(
-            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_deg=({:.3},{:.3},{:.3}) cam_readback=({:.3},{:.3},{:.3}) rendered=({:.3},{:.3},{:.3}) raw={} accepted={} errors={} non_mouse={} absolute={} outside={}",
+            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({:.4},{:.4},{:.4}) cam_readback_rad=({:.4},{:.4},{:.4}) rendered_rad=({:.4},{:.4},{:.4}) raw={} accepted={} errors={} non_mouse={} absolute={} outside={}",
             applied.0, applied.1,
             rotation.x, rotation.y, rotation.z,
             camera_readback.x, camera_readback.y, camera_readback.z,
@@ -560,6 +561,18 @@ mod tests {
         let (x, y) = mouse_counts_to_radians(100, -100);
         assert!((x - 0.06).abs() < 1e-6);
         assert!((y + 0.06).abs() < 1e-6);
+    }
+    #[test]
+    fn gta_vi_camera_rotation_round_trips_in_radians() {
+        let native = Vector3::new(0.25, -0.5, 1.0);
+        let pose = native_rotation_to_pose(native);
+        assert!((pose.pitch - 0.25).abs() < 1e-6);
+        assert!((pose.roll + 0.5).abs() < 1e-6);
+        assert!((pose.yaw - 1.0).abs() < 1e-6);
+        let output = pose_rotation_to_native(pose);
+        assert!((output.x - 0.25).abs() < 1e-6);
+        assert!((output.y + 0.5).abs() < 1e-6);
+        assert!((output.z - 1.0).abs() < 1e-6);
     }
     #[test]
     fn freecam_blocks_keyboard_and_pad_navigation() {
