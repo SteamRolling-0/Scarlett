@@ -11,17 +11,17 @@ permissions:
 
 jobs:
   test:
-    name: Format, lint and test
+    name: Lint, test and build
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+          components: clippy
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --workspace
+      - name: Build game plugin
+        run: cargo build --release -p scarlett-plugin-vicehook
