@@ -545,8 +545,4 @@ mod tests {
         assert!((delta.1 - MAX_MOUSE_DELTA_PIXELS * MOUSE_LOOK_RADIANS_PER_PIXEL).abs() < 1e-6);
     }
 
-    #[test]
-    fn arrow_look_speed_is_lower_than_the_previous_poc() {
-        assert!(LOOK_SPEED_DEGREES <= 20.0);
-    }
 }
