@@ -426,8 +426,14 @@ fn draw_settings_menu(camera: &CameraState) {
     vicehook::draw_text("NUM ENTER: CLOSE MENU", 0.055, 0.26, 0.30, 0xFFBFC8D8);
     let sensitivity_marker = if camera.selected_setting == 0 { ">" } else { " " };
     let speed_marker = if camera.selected_setting == 1 { ">" } else { " " };
-    let sensitivity = format!("{sensitivity_marker} Look sensitivity   {:.1}x", camera.look_sensitivity);
-    let speed = format!("{speed_marker} Movement speed     {:.0}", camera.move_speed);
+    let sensitivity_fill = (((camera.look_sensitivity - MIN_LOOK_SENSITIVITY)
+        / (MAX_LOOK_SENSITIVITY - MIN_LOOK_SENSITIVITY)) * 16.0).round() as usize;
+    let speed_fill = (((camera.move_speed - MIN_MOVE_SPEED)
+        / (MAX_MOVE_SPEED - MIN_MOVE_SPEED)) * 16.0).round() as usize;
+    let sensitivity_bar = format!("{}{}", "=".repeat(sensitivity_fill.min(16)), "-".repeat(16 - sensitivity_fill.min(16)));
+    let speed_bar = format!("{}{}", "=".repeat(speed_fill.min(16)), "-".repeat(16 - speed_fill.min(16)));
+    let sensitivity = format!("{sensitivity_marker} Look sensitivity  [{sensitivity_bar}]  {:.1}x", camera.look_sensitivity);
+    let speed = format!("{speed_marker} Movement speed    [{speed_bar}]  {:.0}", camera.move_speed);
     vicehook::draw_text(&sensitivity, 0.065, 0.32, 0.40, 0xFFFFFFFF);
     vicehook::draw_text(&speed, 0.065, 0.37, 0.40, 0xFFFFFFFF);
     vicehook::draw_text("SHIFT BOOST REMAINS 3x", 0.055, 0.43, 0.28, 0xFFBFC8D8);
