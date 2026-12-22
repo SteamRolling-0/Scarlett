@@ -421,9 +421,9 @@ fn update_settings_menu(camera: &mut CameraState) {
 }
 
 fn draw_settings_menu(camera: &CameraState) {
-    vicehook::draw_text("SCARLETT  |  CAMERA SETTINGS", 0.055, 0.18, 0.48, 0xFFFFFFFF);
-    vicehook::draw_text("UP / DOWN: SELECT     LEFT / RIGHT: ADJUST", 0.055, 0.225, 0.30, 0xFFBFC8D8);
-    vicehook::draw_text("NUM ENTER: CLOSE MENU", 0.055, 0.26, 0.30, 0xFFBFC8D8);
+    vicehook::draw_text("SCARLETT  |  CAMERA SETTINGS", 0.055, 0.18, 0.026, 0xFFFFFFFF);
+    vicehook::draw_text("UP / DOWN: SELECT     LEFT / RIGHT: ADJUST", 0.055, 0.225, 0.016, 0xFFBFC8D8);
+    vicehook::draw_text("NUM ENTER: CLOSE MENU", 0.055, 0.26, 0.016, 0xFFBFC8D8);
     let sensitivity_marker = if camera.selected_setting == 0 { ">" } else { " " };
     let speed_marker = if camera.selected_setting == 1 { ">" } else { " " };
     let sensitivity_fill = (((camera.look_sensitivity - MIN_LOOK_SENSITIVITY)
@@ -434,9 +434,9 @@ fn draw_settings_menu(camera: &CameraState) {
     let speed_bar = format!("{}{}", "=".repeat(speed_fill.min(16)), "-".repeat(16 - speed_fill.min(16)));
     let sensitivity = format!("{sensitivity_marker} Look sensitivity  [{sensitivity_bar}]  {:.1}x", camera.look_sensitivity);
     let speed = format!("{speed_marker} Movement speed    [{speed_bar}]  {:.0}", camera.move_speed);
-    vicehook::draw_text(&sensitivity, 0.065, 0.32, 0.40, 0xFFFFFFFF);
-    vicehook::draw_text(&speed, 0.065, 0.37, 0.40, 0xFFFFFFFF);
-    vicehook::draw_text("SHIFT BOOST REMAINS 3x", 0.055, 0.43, 0.28, 0xFFBFC8D8);
+    vicehook::draw_text(&sensitivity, 0.065, 0.32, 0.021, 0xFFFFFFFF);
+    vicehook::draw_text(&speed, 0.065, 0.37, 0.021, 0xFFFFFFFF);
+    vicehook::draw_text("SHIFT BOOST REMAINS 3x", 0.055, 0.43, 0.015, 0xFFBFC8D8);
 }
 
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
@@ -473,6 +473,11 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         if let Some(camera) = state.as_mut() {
             camera.menu_open = !camera.menu_open;
             raw_mouse::take();
+            vicehook::notify(if camera.menu_open {
+                "SCARLETT camera settings opened"
+            } else {
+                "SCARLETT camera settings closed"
+            });
         }
     }
     if let Some(camera) = state.as_mut() {
