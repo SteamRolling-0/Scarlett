@@ -37,9 +37,9 @@ const LOOK_SPEED_DEGREES: f32 = 10.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 7";
+const BUILD: &str = "build 8";
 // Rotation per mouse count. Lower is less sensitive.
-const MOUSE_RADIANS_PER_COUNT: f32 = 0.0006;
+const MOUSE_RADIANS_PER_COUNT: f32 = 0.0018;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
 const LOOK_SMOOTHING: f32 = 0.08;
 const MOVE_SMOOTHING: f32 = 0.20;
@@ -82,6 +82,7 @@ struct CameraState {
     // Summed input since the last log line.
     look_total: (f32, f32),
     mouse_total: (i32, i32),
+    mouse_applied_degrees: (f32, f32),
     previous_position: Vec3,
 }
 
@@ -266,6 +267,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         log_timer: 0.0,
         look_total: (0.0, 0.0),
         mouse_total: (0, 0),
+        mouse_applied_degrees: (0.0, 0.0),
         previous_position: world_position,
     });
 
@@ -352,15 +354,14 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     let (mouse_x, mouse_y) = raw_mouse::take();
     camera.mouse_total.0 += mouse_x;
     camera.mouse_total.1 += mouse_y;
+    let mut input_report = None;
     if camera.log_timer >= LOOK_LOG_INTERVAL_SECONDS {
         let (x, y) = std::mem::take(&mut camera.look_total);
         camera.log_timer = 0.0;
         let (mx, my) = std::mem::take(&mut camera.mouse_total);
-        let (raw, accepted, read_errors, non_mouse, absolute, outside) =
-            raw_mouse::take_diagnostics();
-        vicehook::log(&format!(
-            "SCARLETT: {BUILD} mouse x={mx} y={my}, game look x={x:.3} y={y:.3}; raw={raw} accepted={accepted} read_errors={read_errors} non_mouse={non_mouse} absolute={absolute} outside_game={outside}"
-        ));
+        let applied = std::mem::replace(&mut camera.mouse_applied_degrees, (0.0, 0.0));
+        let raw = raw_mouse::take_diagnostics();
+        input_report = Some((mx, my, x, y, applied, raw));
     }
 
     // Input changes the targets; the rendered pose eases toward them below.
@@ -380,12 +381,17 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     }
 
     // The mouse comes from Raw Input; the game's look input covers a right stick.
-    let (yaw_delta, pitch_delta) = if mouse_x != 0 || mouse_y != 0 {
+    let mouse_moved = mouse_x != 0 || mouse_y != 0;
+    let (yaw_delta, pitch_delta) = if mouse_moved {
         mouse_counts_to_radians(mouse_x, mouse_y)
     } else {
         look_input_to_radians(look_x, look_y)
     };
     apply_look(target, yaw_delta, pitch_delta);
+    if mouse_moved {
+        camera.mouse_applied_degrees.0 += yaw_delta.to_degrees();
+        camera.mouse_applied_degrees.1 += pitch_delta.to_degrees();
+    }
 
     let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds;
     if vicehook::key_down(VK_Q) {
@@ -407,11 +413,18 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     target.roll = target.roll.clamp(-1.48, 1.48);
 
     let target = *target;
-    let ease = |current, goal| smooth_toward(current, goal, LOOK_SMOOTHING, delta_seconds);
     let orientation = &mut camera.pose.orientation;
-    orientation.yaw = ease(orientation.yaw, target.yaw);
-    orientation.pitch = ease(orientation.pitch, target.pitch);
-    orientation.roll = ease(orientation.roll, target.roll);
+    if mouse_moved {
+        // Raw mouse deltas are already relative input. Apply them to the rendered
+        // pose immediately so a short movement cannot disappear into a target
+        // that is repeatedly sampled between script ticks.
+        *orientation = target;
+    } else {
+        let ease = |current, goal| smooth_toward(current, goal, LOOK_SMOOTHING, delta_seconds);
+        orientation.yaw = ease(orientation.yaw, target.yaw);
+        orientation.pitch = ease(orientation.pitch, target.pitch);
+        orientation.roll = ease(orientation.roll, target.roll);
+    }
 
     let boost = if vicehook::key_down(VK_SHIFT) { BOOST_MULTIPLIER } else { 1.0 };
     let glide = |current, goal| smooth_toward(current, goal, MOVE_SMOOTHING, delta_seconds);
@@ -457,6 +470,19 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     CAM::SET_CAM_ROT(camera.handle, rotation, ROT_ORDER_ZYX, false);
     CAM::SET_CAM_FOV(camera.handle, camera.fov_degrees);
     STREAMING::SET_FOCUS_POS_AND_VEL(position, game_vector(velocity));
+
+    if let Some((mx, my, look_x_total, look_y_total, applied, raw)) = input_report {
+        let camera_readback = CAM::GET_CAM_ROT(camera.handle, ROT_ORDER_ZYX);
+        let rendered_readback = CAM::GET_FINAL_RENDERED_CAM_ROT(ROT_ORDER_ZYX);
+        vicehook::log(&format!(
+            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_deg=({:.3},{:.3},{:.3}) cam_readback=({:.3},{:.3},{:.3}) rendered=({:.3},{:.3},{:.3}) raw={} accepted={} errors={} non_mouse={} absolute={} outside={}",
+            applied.0, applied.1,
+            rotation.x, rotation.y, rotation.z,
+            camera_readback.x, camera_readback.y, camera_readback.z,
+            rendered_readback.x, rendered_readback.y, rendered_readback.z,
+            raw.0, raw.1, raw.2, raw.3, raw.4, raw.5
+        ));
+    }
 }
 
 fn run_camera_loop() {
