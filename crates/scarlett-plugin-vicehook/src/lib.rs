@@ -60,12 +60,14 @@ struct LowLevelMouseData { point:WinPoint, mouse_data:u32, flags:u32, time:u32, 
 struct WinMessage { hwnd:*mut c_void, message:u32, w_param:usize, l_param:isize, time:u32, point:WinPoint, private:u32 }
 type LowLevelMouseProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
 
+#[allow(non_snake_case)]
 #[link(name="kernel32")]
 extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn GetCurrentThreadId() -> u32;
 }
 
+#[allow(non_snake_case)]
 #[link(name="user32")]
 extern "system" {
     fn GetForegroundWindow() -> *mut c_void;
@@ -513,7 +515,8 @@ fn run_camera_loop() {
 fn main() {
     if std::panic::catch_unwind(run_camera_loop).is_err() {
         cleanup(&mut lock_state());
-        vicehook::log("SCARLETT: freecam loop panicked; camera state restored");
+        stop_mouse_hook();
+        vicehook::log("SCARLETT: freecam loop panicked; camera and mouse hook restored");
     }
 }
 
