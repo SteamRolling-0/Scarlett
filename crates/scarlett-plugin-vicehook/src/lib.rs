@@ -4,7 +4,8 @@
 use core::ffi::c_void;
 use scarlett_camera::{translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
-use std::sync::Mutex;
+use std::sync::{atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering}, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use vicehook::natives::{CAM, ENTITY, PAD, PED, PLAYER, STREAMING};
 use vicehook::{sys, Entity, HMODULE, Vector3};
@@ -24,79 +25,71 @@ const VK_Q: u32 = 0x51;
 const VK_S: u32 = 0x53;
 const VK_W: u32 = 0x57;
 const VK_Z: u32 = 0x5A;
-const VK_F7: u32 = 0x76;
+const VK_NUMPAD_DECIMAL: u32 = 0x6E;
+const VK_DELETE: u32 = 0x2E;
+const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
 const ROT_ORDER_ZYX: i32 = 2;
 const BASE_SPEED: f32 = 14.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
 const LOOK_SPEED_DEGREES: f32 = 20.0;
 const MOUSE_LOOK_RADIANS_PER_PIXEL: f32 = 0.0010;
 const MAX_MOUSE_DELTA_PIXELS: f32 = 80.0;
-// VH_BLOCK_MOUSE_POINTER from ViceHook's SDK (bit 3). It blocks clicks/wheel
-// and, on cursor-pinning layers, keeps mouse movement from the game camera.
-const VH_BLOCK_MOUSE_POINTER: u32 = 8;
-const GAMEPLAY_CONTROLS_TO_BLOCK: [u32; 23] = [
-    1, 2, 14, 15, 16, 17, 24, 25, 37, 69, 70, 140, 141, 142, 143,
-    157, 158, 159, 160, 161, 162, 163, 164,
-];
+const VH_BLOCK_KEYBOARD: u32 = 1;
+const VH_BLOCK_MOUSE: u32 = 4;
+const WH_MOUSE_LL: i32 = 14;
+const HC_ACTION: i32 = 0;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_QUIT: u32 = 0x0012;
+const PM_NOREMOVE: u32 = 0;
+const LLMHF_INJECTED: u32 = 1;
+const LAST_GAME_CONTROL: u32 = 360;
 const ROLL_SPEED_DEGREES: f32 = 55.0;
 const FOV_SPEED_DEGREES: f32 = 35.0;
-const CONTROL_KEYS: [u32; 15] = [
-    VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_A,
-    VK_C, VK_D, VK_E, VK_Q, VK_S, VK_W, VK_Z,
-];
+
 
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct WinRect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
+struct WinRect { left:i32, top:i32, right:i32, bottom:i32 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct WinPoint {
-    x: i32,
-    y: i32,
-}
-
+struct WinPoint { x:i32, y:i32 }
 #[repr(C)]
-struct WinCursorInfo {
-    size: u32,
-    flags: u32,
-    cursor: *mut c_void,
-    point: WinPoint,
-}
-
+struct LowLevelMouseData { point:WinPoint, mouse_data:u32, flags:u32, time:u32, extra_info:usize }
 #[repr(C)]
-struct ViceHookMouse {
-    size: u32,
-    x: f32,
-    y: f32,
-    inside: i32,
-    buttons: u32,
-    wheel: i32,
-}
+struct WinMessage { hwnd:*mut c_void, message:u32, w_param:usize, l_param:isize, time:u32, point:WinPoint, private:u32 }
+type LowLevelMouseProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
 
-const CURSOR_SHOWING: u32 = 0x0000_0001;
-
-#[link(name = "user32")]
+#[link(name="user32")]
 extern "system" {
     fn GetForegroundWindow() -> *mut c_void;
-    fn GetClientRect(window: *mut c_void, rect: *mut WinRect) -> i32;
-    fn GetClipCursor(rect: *mut WinRect) -> i32;
-    fn GetCursorInfo(info: *mut WinCursorInfo) -> i32;
+    fn GetWindowThreadProcessId(window:*mut c_void, process_id:*mut u32) -> u32;
+    fn GetCurrentProcessId() -> u32;
+    fn GetCursorPos(point:*mut WinPoint) -> i32;
+    fn GetClipCursor(rect:*mut WinRect) -> i32;
+    fn SetWindowsHookExW(hook_id:i32, proc:Option<LowLevelMouseProc>, module:*mut c_void, thread_id:u32) -> *mut c_void;
+    fn CallNextHookEx(hook:*mut c_void, code:i32, w_param:usize, l_param:isize) -> isize;
+    fn UnhookWindowsHookEx(hook:*mut c_void) -> i32;
+    fn GetCurrentThreadId() -> u32;
+    fn PeekMessageW(message:*mut WinMessage, window:*mut c_void, min:u32, max:u32, remove:u32) -> i32;
+    fn GetMessageW(message:*mut WinMessage, window:*mut c_void, min:u32, max:u32) -> i32;
+    fn TranslateMessage(message:*const WinMessage) -> i32;
+    fn DispatchMessageW(message:*const WinMessage) -> isize;
+    fn PostThreadMessageW(thread_id:u32, message:u32, w_param:usize, l_param:isize) -> i32;
 }
 
-#[derive(Clone, Copy, Default)]
-struct MouseLookState {
-    last_x: f32,
-    last_y: f32,
-    has_last: bool,
-    pointer_held: bool,
-}
+static PLUGIN_MODULE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static MOUSE_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MOUSE_HOOK_READY: AtomicBool = AtomicBool::new(false);
+static MOUSE_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static MOUSE_DELTA_X: AtomicI32 = AtomicI32::new(0);
+static MOUSE_DELTA_Y: AtomicI32 = AtomicI32::new(0);
+static MOUSE_LAST_X: AtomicI32 = AtomicI32::new(0);
+static MOUSE_LAST_Y: AtomicI32 = AtomicI32::new(0);
+static MOUSE_LAST_VALID: AtomicBool = AtomicBool::new(false);
+static MOUSE_LAST_PINNED: AtomicBool = AtomicBool::new(false);
+static MOUSE_HOOK_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static NUMPAD_DELETE_PRESSED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct CameraState {
@@ -105,7 +98,6 @@ struct CameraState {
     pose: CameraPose,
     fov_degrees: f32,
     previous_position: Vec3,
-    mouse_look: MouseLookState,
 }
 
 static CAMERA_STATE: Mutex<Option<CameraState>> = Mutex::new(None);
@@ -141,114 +133,124 @@ fn key_axis(positive: u32, negative: u32) -> f32 {
 }
 
 
-fn read_mouse_state() -> Option<ViceHookMouse> {
-    let mut mouse = ViceHookMouse {
-        size: core::mem::size_of::<ViceHookMouse>() as u32,
-        x: 0.0,
-        y: 0.0,
-        inside: 0,
-        buttons: 0,
-        wheel: 0,
-    };
-    let ok = unsafe {
-        sys::getMouseState((&mut mouse as *mut ViceHookMouse).cast::<c_void>())
-    };
-    (ok != 0).then_some(mouse)
-}
-
-fn mouse_window_size() -> Option<(f32, f32)> {
-    unsafe {
-        let window = GetForegroundWindow();
-        if window.is_null() {
-            return None;
-        }
-        let mut rect = WinRect::default();
-        if GetClientRect(window, &mut rect) == 0 {
-            return None;
-        }
-        let width = (rect.right - rect.left) as f32;
-        let height = (rect.bottom - rect.top) as f32;
-        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
-            .then_some((width, height))
-    }
-}
-
-fn mouse_cursor_is_held() -> bool {
+fn mouse_cursor_is_pinned() -> bool {
     unsafe {
         let mut clip = WinRect::default();
-        let pinned = GetClipCursor(&mut clip) != 0
-            && clip.right - clip.left <= 4
-            && clip.bottom - clip.top <= 4;
+        GetClipCursor(&mut clip) != 0 && clip.right - clip.left <= 4 && clip.bottom - clip.top <= 4
+    }
+}
 
-        let mut info = WinCursorInfo {
-            size: core::mem::size_of::<WinCursorInfo>() as u32,
-            flags: 0,
-            cursor: core::ptr::null_mut(),
-            point: WinPoint::default(),
+fn add_mouse_delta(dx:i32, dy:i32) {
+    MOUSE_DELTA_X.fetch_add(dx, Ordering::Relaxed);
+    MOUSE_DELTA_Y.fetch_add(dy, Ordering::Relaxed);
+}
+
+unsafe extern "system" fn mouse_hook_proc(code:i32, w_param:usize, l_param:isize) -> isize {
+    if code >= HC_ACTION && w_param as u32 == WM_MOUSEMOVE && MOUSE_CAPTURE_ACTIVE.load(Ordering::Relaxed) {
+        let event = unsafe { &*(l_param as *const LowLevelMouseData) };
+        let window = unsafe { GetForegroundWindow() };
+        let mut process_id = 0;
+        if !window.is_null() { unsafe { GetWindowThreadProcessId(window, &mut process_id) }; }
+
+        if process_id != 0 && process_id == unsafe { GetCurrentProcessId() } {
+            if event.flags & LLMHF_INJECTED == 0 {
+                let pinned = mouse_cursor_is_pinned();
+                if pinned {
+                    let mut cursor = WinPoint::default();
+                    if unsafe { GetCursorPos(&mut cursor) } != 0 {
+                        let dx = event.point.x - cursor.x;
+                        let dy = event.point.y - cursor.y;
+                        let had = MOUSE_LAST_VALID.swap(true, Ordering::Relaxed);
+                        let was_pinned = MOUSE_LAST_PINNED.swap(true, Ordering::Relaxed);
+                        MOUSE_LAST_X.store(cursor.x, Ordering::Relaxed);
+                        MOUSE_LAST_Y.store(cursor.y, Ordering::Relaxed);
+                        if had && was_pinned { add_mouse_delta(dx, dy); }
+                    }
+                } else {
+                    let had = MOUSE_LAST_VALID.swap(true, Ordering::Relaxed);
+                    let was_pinned = MOUSE_LAST_PINNED.swap(false, Ordering::Relaxed);
+                    let old_x = MOUSE_LAST_X.swap(event.point.x, Ordering::Relaxed);
+                    let old_y = MOUSE_LAST_Y.swap(event.point.y, Ordering::Relaxed);
+                    if had && !was_pinned {
+                        add_mouse_delta(event.point.x - old_x, event.point.y - old_y);
+                    }
+                }
+            }
+            return 1; // swallow game-window mouse movement while freecam owns input
+        }
+    }
+    unsafe { CallNextHookEx(core::ptr::null_mut(), code, w_param, l_param) }
+}
+
+fn mouse_hook_thread_main() {
+    unsafe {
+        let mut message = WinMessage {
+            hwnd:core::ptr::null_mut(), message:0, w_param:0, l_param:0,
+            time:0, point:WinPoint::default(), private:0,
         };
-        let hidden = GetCursorInfo(&mut info) != 0 && info.flags & CURSOR_SHOWING == 0;
-        pinned || hidden
+        PeekMessageW(&mut message, core::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        MOUSE_HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);
+        let hook = SetWindowsHookExW(
+            WH_MOUSE_LL, Some(mouse_hook_proc), PLUGIN_MODULE.load(Ordering::Relaxed), 0
+        );
+        if hook.is_null() {
+            MOUSE_HOOK_THREAD_ID.store(0, Ordering::Relaxed);
+            vicehook::log("SCARLETT: could not install the mouse input hook");
+            return;
+        }
+        MOUSE_HOOK_READY.store(true, Ordering::Relaxed);
+        vicehook::log("SCARLETT: relative mouse hook ready");
+        while GetMessageW(&mut message, core::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        MOUSE_HOOK_READY.store(false, Ordering::Relaxed);
+        MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+        UnhookWindowsHookEx(hook);
+        MOUSE_HOOK_THREAD_ID.store(0, Ordering::Relaxed);
     }
 }
 
-fn mouse_delta_from_positions(
-    previous: (f32, f32),
-    current: (f32, f32),
-    width: f32,
-    height: f32,
-) -> (f32, f32) {
-    let dx_pixels = (current.0 - previous.0) * width;
-    let dy_pixels = (current.1 - previous.1) * height;
-    let dx_pixels = if dx_pixels.is_finite() {
-        dx_pixels.clamp(-MAX_MOUSE_DELTA_PIXELS, MAX_MOUSE_DELTA_PIXELS)
-    } else {
-        0.0
-    };
-    let dy_pixels = if dy_pixels.is_finite() {
-        dy_pixels.clamp(-MAX_MOUSE_DELTA_PIXELS, MAX_MOUSE_DELTA_PIXELS)
-    } else {
-        0.0
-    };
-    (
-        dx_pixels * MOUSE_LOOK_RADIANS_PER_PIXEL,
-        dy_pixels * MOUSE_LOOK_RADIANS_PER_PIXEL,
-    )
+fn start_mouse_hook() {
+    let mut slot = MOUSE_HOOK_THREAD.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_some() { return; }
+    match thread::Builder::new().name("ScarlettMouseHook".to_string()).spawn(mouse_hook_thread_main) {
+        Ok(handle) => *slot = Some(handle),
+        Err(_) => vicehook::log("SCARLETT: failed to start the mouse input thread"),
+    }
 }
 
-fn read_mouse_delta(look: &mut MouseLookState) -> (f32, f32) {
-    let Some(mouse) = read_mouse_state() else {
-        look.has_last = false;
-        return (0.0, 0.0);
-    };
-    if mouse.inside == 0 || !mouse.x.is_finite() || !mouse.y.is_finite() {
-        look.has_last = false;
-        return (0.0, 0.0);
-    }
-    let Some((width, height)) = mouse_window_size() else {
-        look.has_last = false;
-        return (0.0, 0.0);
-    };
+fn stop_mouse_hook() {
+    MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+    let id = MOUSE_HOOK_THREAD_ID.load(Ordering::Relaxed);
+    if id != 0 { unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) }; }
+    let handle = MOUSE_HOOK_THREAD.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(handle) = handle { let _ = handle.join(); }
+    MOUSE_HOOK_READY.store(false, Ordering::Relaxed);
+}
 
-    let pointer_held = mouse_cursor_is_held();
-    if !look.has_last || look.pointer_held != pointer_held {
-        look.last_x = mouse.x;
-        look.last_y = mouse.y;
-        look.pointer_held = pointer_held;
-        look.has_last = true;
-        return (0.0, 0.0);
-    }
+fn reset_mouse_input_baseline() {
+    MOUSE_DELTA_X.store(0, Ordering::Relaxed);
+    MOUSE_DELTA_Y.store(0, Ordering::Relaxed);
+    let mut cursor = WinPoint::default();
+    if unsafe { GetCursorPos(&mut cursor) } != 0 {
+        MOUSE_LAST_X.store(cursor.x, Ordering::Relaxed);
+        MOUSE_LAST_Y.store(cursor.y, Ordering::Relaxed);
+        MOUSE_LAST_PINNED.store(mouse_cursor_is_pinned(), Ordering::Relaxed);
+        MOUSE_LAST_VALID.store(true, Ordering::Relaxed);
+    } else { MOUSE_LAST_VALID.store(false, Ordering::Relaxed); }
+}
 
-    let delta = mouse_delta_from_positions(
-        (look.last_x, look.last_y),
-        (mouse.x, mouse.y),
-        width,
-        height,
-    );
-    // Advance the baseline every tick. A stationary cursor therefore produces
-    // exactly zero rotation instead of reapplying its offset from screen centre.
-    look.last_x = mouse.x;
-    look.last_y = mouse.y;
-    delta
+fn mouse_pixels_to_radians(dx:f32, dy:f32) -> (f32, f32) {
+    let dx = if dx.is_finite() { dx.clamp(-MAX_MOUSE_DELTA_PIXELS, MAX_MOUSE_DELTA_PIXELS) } else { 0.0 };
+    let dy = if dy.is_finite() { dy.clamp(-MAX_MOUSE_DELTA_PIXELS, MAX_MOUSE_DELTA_PIXELS) } else { 0.0 };
+    (dx * MOUSE_LOOK_RADIANS_PER_PIXEL, dy * MOUSE_LOOK_RADIANS_PER_PIXEL)
+}
+
+fn read_mouse_delta() -> (f32, f32) {
+    let dx = MOUSE_DELTA_X.swap(0, Ordering::Relaxed) as f32;
+    let dy = MOUSE_DELTA_Y.swap(0, Ordering::Relaxed) as f32;
+    mouse_pixels_to_radians(dx, dy)
 }
 
 fn apply_mouse_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: f32) {
@@ -261,6 +263,8 @@ fn apply_mouse_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: 
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
+    MOUSE_CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+    reset_mouse_input_baseline();
     let Some(camera) = state.take() else {
         return;
     };
@@ -331,42 +335,63 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     ENTITY::FREEZE_ENTITY_POSITION(player, true);
     STREAMING::SET_FOCUS_POS_AND_VEL(position, Vector3::new(0.0, 0.0, 0.0));
 
+    reset_mouse_input_baseline();
+    MOUSE_CAPTURE_ACTIVE.store(MOUSE_HOOK_READY.load(Ordering::Relaxed), Ordering::Relaxed);
+
     *state = Some(CameraState {
         handle: camera,
         player,
         pose,
         fov_degrees,
         previous_position: world_position,
-        mouse_look: MouseLookState::default(),
     });
 
     vicehook::log("SCARLETT: detached camera enabled");
-    vicehook::notify("SCARLETT freecam enabled — F7 to exit");
+    if !MOUSE_HOOK_READY.load(Ordering::Relaxed) {
+        vicehook::notify("SCARLETT: mouse hook unavailable; check ViceHook.log");
+    }
+    vicehook::notify("SCARLETT freecam enabled — Num Delete to exit");
 }
 
 fn block_game_controls() {
-    for key in CONTROL_KEYS.into_iter().chain([VK_F7]) {
-        unsafe { sys::blockGameKey(key as i32) };
-    }
+    // Block the game's complete keyboard path and mouse buttons/wheel.
+    // ViceHook's own key handler still supplies SCARLETT's movement key state.
+    unsafe { sys::blockGameInput(VH_BLOCK_KEYBOARD | VH_BLOCK_MOUSE) };
 
-    // Use the host-aware pointer mode: on cursor-pinning layers this also
-    // blocks mouse movement from the game's camera while getMouseState tracks it.
-    unsafe { sys::blockGameInput(VH_BLOCK_MOUSE_POINTER) };
-    for control in GAMEPLAY_CONTROLS_TO_BLOCK {
+    // Cover all known GTA VI player control ids, not only the previous weapon/
+    // attack subset. This prevents player movement, look, combat and pad actions.
+    for control in 0..=LAST_GAME_CONTROL {
         PAD::DISABLE_CONTROL_ACTION(0, control, true);
     }
 }
 
+unsafe extern "C" fn scarlett_key_handler(
+    vk:u32, repeats:u16, scan_code:u8, is_extended:i32, is_with_alt:i32,
+    was_down_before:i32, is_up_now:i32,
+) {
+    unsafe { vicehook::on_key(vk, repeats, scan_code, is_extended, is_with_alt, was_down_before, is_up_now); }
+
+    // Keypad Decimal has VK_DECIMAL with NumLock on, and VK_DELETE with
+    // the non-extended keypad scan code when NumLock is off.
+    let num_delete = vk == VK_NUMPAD_DECIMAL
+        || (vk == VK_DELETE && scan_code == NUMPAD_DELETE_SCAN_CODE && is_extended == 0);
+    if num_delete && is_up_now == 0 && was_down_before == 0 {
+        NUMPAD_DELETE_PRESSED.store(true, Ordering::Relaxed);
+    }
+}
+fn numpad_delete_pressed() -> bool {
+    NUMPAD_DELETE_PRESSED.swap(false, Ordering::Relaxed)
+}
+
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if state.is_none() {
-        if vicehook::key_pressed(VK_F7) {
-            unsafe { sys::blockGameKey(VK_F7 as i32) };
+        if numpad_delete_pressed() {
             enable_freecam(state);
         }
         return;
     }
 
-    let toggle_off = vicehook::key_pressed(VK_F7);
+    let toggle_off = numpad_delete_pressed();
 
     let Some(snapshot) = *state else {
         return;
@@ -392,7 +417,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     };
 
-    let mouse_delta = read_mouse_delta(&mut camera.mouse_look);
+    let mouse_delta = read_mouse_delta();
 
     let look_step = LOOK_SPEED_DEGREES.to_radians() * delta_seconds;
     if vicehook::key_down(VK_UP) {
@@ -467,7 +492,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
 fn run_camera_loop() {
     vicehook::log("SCARLETT: Rust freecam adapter loaded");
-    vicehook::notify("SCARLETT ready — press F7 for freecam");
+    start_mouse_hook();
+    vicehook::notify("SCARLETT ready — press Num Delete for freecam");
 
     let mut previous_frame = Instant::now();
     loop {
@@ -493,7 +519,8 @@ unsafe extern "C" fn script_entry() {
 
 unsafe extern "C" fn on_unload() {
     cleanup(&mut lock_state());
-    vicehook::log("SCARLETT: camera state restored before plugin reload");
+    stop_mouse_hook();
+    vicehook::log("SCARLETT: camera and mouse hook stopped before plugin reload");
 }
 
 /// # Safety
@@ -508,12 +535,13 @@ pub unsafe extern "system" fn DllMain(
 ) -> i32 {
     match reason {
         1 => unsafe {
+            PLUGIN_MODULE.store(module, Ordering::Relaxed);
             sys::scriptRegister(module, Some(script_entry));
-            sys::keyboardHandlerRegister(Some(vicehook::on_key));
+            sys::keyboardHandlerRegister(Some(scarlett_key_handler));
             sys::unloadHandlerRegister(module, Some(on_unload));
         },
         0 => unsafe {
-            sys::keyboardHandlerUnregister(Some(vicehook::on_key));
+            sys::keyboardHandlerUnregister(Some(scarlett_key_handler));
             sys::scriptUnregister(module);
         },
         _ => {}
@@ -524,25 +552,25 @@ pub unsafe extern "system" fn DllMain(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn stationary_mouse_position_produces_no_camera_rotation() {
-        let delta = mouse_delta_from_positions((0.5, 0.5), (0.5, 0.5), 2560.0, 1600.0);
-        assert_eq!(delta, (0.0, 0.0));
+    fn zero_mouse_delta_produces_no_rotation() {
+        assert_eq!(mouse_pixels_to_radians(0.0, 0.0), (0.0, 0.0));
     }
-
     #[test]
-    fn mouse_delta_uses_change_since_previous_sample() {
-        let delta = mouse_delta_from_positions((0.5, 0.5), (0.51, 0.505), 2560.0, 1600.0);
-        assert!((delta.0 - 0.0256).abs() < 1e-6);
-        assert!((delta.1 - 0.008).abs() < 1e-6);
+    fn mouse_pixels_convert_to_camera_radians() {
+        let d=mouse_pixels_to_radians(10.0,5.0);
+        assert!((d.0-0.01).abs()<1e-6);
+        assert!((d.1-0.005).abs()<1e-6);
     }
-
     #[test]
-    fn mouse_delta_is_clamped_after_a_large_input_spike() {
-        let delta = mouse_delta_from_positions((0.0, 0.0), (1.0, 1.0), 2560.0, 1600.0);
-        assert!((delta.0 - MAX_MOUSE_DELTA_PIXELS * MOUSE_LOOK_RADIANS_PER_PIXEL).abs() < 1e-6);
-        assert!((delta.1 - MAX_MOUSE_DELTA_PIXELS * MOUSE_LOOK_RADIANS_PER_PIXEL).abs() < 1e-6);
+    fn mouse_delta_spikes_are_clamped() {
+        let d=mouse_pixels_to_radians(500.0,-500.0);
+        assert!((d.0-MAX_MOUSE_DELTA_PIXELS*MOUSE_LOOK_RADIANS_PER_PIXEL).abs()<1e-6);
+        assert!((d.1+MAX_MOUSE_DELTA_PIXELS*MOUSE_LOOK_RADIANS_PER_PIXEL).abs()<1e-6);
     }
-
+    #[test]
+    fn numpad_decimal_is_the_toggle_key() {
+        assert_eq!(VK_NUMPAD_DECIMAL,0x6E);
+        assert_eq!(NUMPAD_DELETE_SCAN_CODE,0x53);
+    }
 }
