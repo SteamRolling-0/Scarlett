@@ -1,6 +1,7 @@
 //! Initial detached-camera implementation for the ViceHook host.
 //! All native calls are made on ViceHook's game script fiber.
 
+use core::ffi::c_void;
 use scarlett_camera::{translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
 use std::sync::Mutex;
@@ -27,8 +28,12 @@ const VK_F7: u32 = 0x76;
 const ROT_ORDER_ZYX: i32 = 2;
 const BASE_SPEED: f32 = 14.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
-const LOOK_SPEED_DEGREES: f32 = 80.0;
-const VH_BLOCK_MOUSE: u32 = 4;
+const LOOK_SPEED_DEGREES: f32 = 20.0;
+const MOUSE_LOOK_RADIANS_PER_PIXEL: f32 = 0.0010;
+const MAX_MOUSE_DELTA_PIXELS: f32 = 80.0;
+// VH_BLOCK_MOUSE_POINTER from ViceHook's SDK (bit 3). It blocks clicks/wheel
+// and, on cursor-pinning layers, keeps mouse movement from the game camera.
+const VH_BLOCK_MOUSE_POINTER: u32 = 8;
 const GAMEPLAY_CONTROLS_TO_BLOCK: [u32; 23] = [
     1, 2, 14, 15, 16, 17, 24, 25, 37, 69, 70, 140, 141, 142, 143,
     157, 158, 159, 160, 161, 162, 163, 164,
@@ -40,6 +45,59 @@ const CONTROL_KEYS: [u32; 15] = [
     VK_C, VK_D, VK_E, VK_Q, VK_S, VK_W, VK_Z,
 ];
 
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct WinCursorInfo {
+    size: u32,
+    flags: u32,
+    cursor: *mut c_void,
+    point: WinPoint,
+}
+
+#[repr(C)]
+struct ViceHookMouse {
+    size: u32,
+    x: f32,
+    y: f32,
+    inside: i32,
+    buttons: u32,
+    wheel: i32,
+}
+
+const CURSOR_SHOWING: u32 = 0x0000_0001;
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> *mut c_void;
+    fn GetClientRect(window: *mut c_void, rect: *mut WinRect) -> i32;
+    fn GetClipCursor(rect: *mut WinRect) -> i32;
+    fn GetCursorInfo(info: *mut WinCursorInfo) -> i32;
+}
+
+#[derive(Clone, Copy, Default)]
+struct MouseLookState {
+    last_x: f32,
+    last_y: f32,
+    has_last: bool,
+    pointer_held: bool,
+}
+
 #[derive(Clone, Copy)]
 struct CameraState {
     handle: i32,
@@ -47,6 +105,7 @@ struct CameraState {
     pose: CameraPose,
     fov_degrees: f32,
     previous_position: Vec3,
+    mouse_look: MouseLookState,
 }
 
 static CAMERA_STATE: Mutex<Option<CameraState>> = Mutex::new(None);
@@ -79,6 +138,126 @@ fn key_axis(positive: u32, negative: u32) -> f32 {
     let positive_value = if vicehook::key_down(positive) { 1.0 } else { 0.0 };
     let negative_value = if vicehook::key_down(negative) { 1.0 } else { 0.0 };
     positive_value - negative_value
+}
+
+
+fn read_mouse_state() -> Option<ViceHookMouse> {
+    let mut mouse = ViceHookMouse {
+        size: core::mem::size_of::<ViceHookMouse>() as u32,
+        x: 0.0,
+        y: 0.0,
+        inside: 0,
+        buttons: 0,
+        wheel: 0,
+    };
+    let ok = unsafe {
+        sys::getMouseState((&mut mouse as *mut ViceHookMouse).cast::<c_void>())
+    };
+    (ok != 0).then_some(mouse)
+}
+
+fn mouse_window_size() -> Option<(f32, f32)> {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() {
+            return None;
+        }
+        let mut rect = WinRect::default();
+        if GetClientRect(window, &mut rect) == 0 {
+            return None;
+        }
+        let width = (rect.right - rect.left) as f32;
+        let height = (rect.bottom - rect.top) as f32;
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+            .then_some((width, height))
+    }
+}
+
+fn mouse_cursor_is_held() -> bool {
+    unsafe {
+        let mut clip = WinRect::default();
+        let pinned = GetClipCursor(&mut clip) != 0
+            && clip.right - clip.left <= 4
+            && clip.bottom - clip.top <= 4;
+
+        let mut info = WinCursorInfo {
+            size: core::mem::size_of::<WinCursorInfo>() as u32,
+            flags: 0,
+            cursor: core::ptr::null_mut(),
+            point: WinPoint::default(),
+        };
+        let hidden = GetCursorInfo(&mut info) != 0 && info.flags & CURSOR_SHOWING == 0;
+        pinned || hidden
+    }
+}
+
+fn mouse_delta_from_positions(
+    previous: (f32, f32),
+    current: (f32, f32),
+    width: f32,
+    height: f32,
+) -> (f32, f32) {
+    let dx_pixels = (current.0 - previous.0) * width;
+    let dy_pixels = (current.1 - previous.1) * height;
+    let dx_pixels = if dx_pixels.is_finite() {
+        dx_pixels.clamp(-MAX_MOUSE_DELTA_PIXELS, MAX_MOUSE_DELTA_PIXELS)
+    } else {
+        0.0
+    };
+    let dy_pixels = if dy_pixels.is_finite() {
+        dy_pixels.clamp(-MAX_MOUSE_DELTA_PIXELS, MAX_MOUSE_DELTA_PIXELS)
+    } else {
+        0.0
+    };
+    (
+        dx_pixels * MOUSE_LOOK_RADIANS_PER_PIXEL,
+        dy_pixels * MOUSE_LOOK_RADIANS_PER_PIXEL,
+    )
+}
+
+fn read_mouse_delta(look: &mut MouseLookState) -> (f32, f32) {
+    let Some(mouse) = read_mouse_state() else {
+        look.has_last = false;
+        return (0.0, 0.0);
+    };
+    if mouse.inside == 0 || !mouse.x.is_finite() || !mouse.y.is_finite() {
+        look.has_last = false;
+        return (0.0, 0.0);
+    }
+    let Some((width, height)) = mouse_window_size() else {
+        look.has_last = false;
+        return (0.0, 0.0);
+    };
+
+    let pointer_held = mouse_cursor_is_held();
+    if !look.has_last || look.pointer_held != pointer_held {
+        look.last_x = mouse.x;
+        look.last_y = mouse.y;
+        look.pointer_held = pointer_held;
+        look.has_last = true;
+        return (0.0, 0.0);
+    }
+
+    let delta = mouse_delta_from_positions(
+        (look.last_x, look.last_y),
+        (mouse.x, mouse.y),
+        width,
+        height,
+    );
+    // Advance the baseline every tick. A stationary cursor therefore produces
+    // exactly zero rotation instead of reapplying its offset from screen centre.
+    look.last_x = mouse.x;
+    look.last_y = mouse.y;
+    delta
+}
+
+fn apply_mouse_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: f32) {
+    if yaw_delta.is_finite() {
+        orientation.yaw -= yaw_delta;
+    }
+    if pitch_delta.is_finite() {
+        orientation.pitch -= pitch_delta;
+    }
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
@@ -158,6 +337,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         pose,
         fov_degrees,
         previous_position: world_position,
+        mouse_look: MouseLookState::default(),
     });
 
     vicehook::log("SCARLETT: detached camera enabled");
@@ -169,9 +349,9 @@ fn block_game_controls() {
         unsafe { sys::blockGameKey(key as i32) };
     }
 
-    // Block mouse clicks and wheel input, then suppress gameplay actions
-    // that could otherwise affect the player while the detached camera is active.
-    unsafe { sys::blockGameInput(VH_BLOCK_MOUSE) };
+    // Use the host-aware pointer mode: on cursor-pinning layers this also
+    // blocks mouse movement from the game's camera while getMouseState tracks it.
+    unsafe { sys::blockGameInput(VH_BLOCK_MOUSE_POINTER) };
     for control in GAMEPLAY_CONTROLS_TO_BLOCK {
         PAD::DISABLE_CONTROL_ACTION(0, control, true);
     }
@@ -212,6 +392,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     };
 
+    let mouse_delta = read_mouse_delta(&mut camera.mouse_look);
+
     let look_step = LOOK_SPEED_DEGREES.to_radians() * delta_seconds;
     if vicehook::key_down(VK_UP) {
         camera.pose.orientation.pitch += look_step;
@@ -225,6 +407,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if vicehook::key_down(VK_RIGHT) {
         camera.pose.orientation.yaw -= look_step;
     }
+
+    apply_mouse_look(&mut camera.pose.orientation, mouse_delta.0, mouse_delta.1);
 
     let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds;
     if vicehook::key_down(VK_Q) {
@@ -335,4 +519,34 @@ pub unsafe extern "system" fn DllMain(
         _ => {}
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stationary_mouse_position_produces_no_camera_rotation() {
+        let delta = mouse_delta_from_positions((0.5, 0.5), (0.5, 0.5), 2560.0, 1600.0);
+        assert_eq!(delta, (0.0, 0.0));
+    }
+
+    #[test]
+    fn mouse_delta_uses_change_since_previous_sample() {
+        let delta = mouse_delta_from_positions((0.5, 0.5), (0.51, 0.505), 2560.0, 1600.0);
+        assert!((delta.0 - 0.0256).abs() < 1e-6);
+        assert!((delta.1 - 0.008).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mouse_delta_is_clamped_after_a_large_input_spike() {
+        let delta = mouse_delta_from_positions((0.0, 0.0), (1.0, 1.0), 2560.0, 1600.0);
+        assert!((delta.0 - MAX_MOUSE_DELTA_PIXELS * MOUSE_LOOK_RADIANS_PER_PIXEL).abs() < 1e-6);
+        assert!((delta.1 - MAX_MOUSE_DELTA_PIXELS * MOUSE_LOOK_RADIANS_PER_PIXEL).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arrow_look_speed_is_lower_than_the_previous_poc() {
+        assert!(LOOK_SPEED_DEGREES <= 20.0);
+    }
 }
