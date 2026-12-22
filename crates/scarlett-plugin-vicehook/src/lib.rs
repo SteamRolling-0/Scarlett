@@ -475,12 +475,19 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if let Some((mx, my, look_x_total, look_y_total, applied, raw)) = input_report {
         let camera_readback = CAM::GET_CAM_ROT(camera.handle, ROT_ORDER_YXZ);
         let rendered_readback = CAM::GET_FINAL_RENDERED_CAM_ROT(ROT_ORDER_YXZ);
+        // ViceHook's Vector3 is packed; copy fields to aligned scalars before formatting.
+        let sent_x = rotation.x;
+        let sent_y = rotation.y;
+        let sent_z = rotation.z;
+        let cam_x = camera_readback.x;
+        let cam_y = camera_readback.y;
+        let cam_z = camera_readback.z;
+        let rendered_x = rendered_readback.x;
+        let rendered_y = rendered_readback.y;
+        let rendered_z = rendered_readback.z;
         vicehook::log(&format!(
-            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({:.4},{:.4},{:.4}) cam_readback_rad=({:.4},{:.4},{:.4}) rendered_rad=({:.4},{:.4},{:.4}) raw={} accepted={} errors={} non_mouse={} absolute={} outside={}",
+            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({sent_x:.4},{sent_y:.4},{sent_z:.4}) cam_readback_rad=({cam_x:.4},{cam_y:.4},{cam_z:.4}) rendered_rad=({rendered_x:.4},{rendered_y:.4},{rendered_z:.4}) raw={} accepted={} errors={} non_mouse={} absolute={} outside={}",
             applied.0, applied.1,
-            rotation.x, rotation.y, rotation.z,
-            camera_readback.x, camera_readback.y, camera_readback.z,
-            rendered_readback.x, rendered_readback.y, rendered_readback.z,
             raw.0, raw.1, raw.2, raw.3, raw.4, raw.5
         ));
     }
