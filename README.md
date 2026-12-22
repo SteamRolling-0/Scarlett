@@ -16,14 +16,14 @@ SCARLETT is a Rust-first project for exploring and photographing the GTA VI worl
 
 ## First freecam proof of concept
 
-- F7 toggles the detached camera.
-- Mouse movement rotates the camera using per-sample movement deltas.
+- Num Delete toggles the detached camera.
+- Mouse movement rotates the camera through a dedicated relative-input hook.
 - WASD moves; Space/Ctrl ascends and descends.
 - Arrow keys provide slower camera rotation; Q/E roll.
 - Z/C adjusts FOV; Left Shift boosts movement speed.
-- The player is frozen while the camera is detached.
-- Streaming focus follows the camera.
-- F7 exit, panic handling and ViceHook plugin reload restore camera/player state.
+- Gameplay keyboard/mouse input and player control actions are suppressed while freecam is active.
+- The player is frozen and streaming focus follows the camera.
+- Toggle exit, panic handling and ViceHook plugin reload restore camera/player state and stop the mouse hook.
 
 The initial test is restricted to on-foot sessions. See [docs/FREECAM.md](docs/FREECAM.md) for controls and test instructions.
 
