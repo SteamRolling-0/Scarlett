@@ -32,12 +32,12 @@ const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
 const ROT_ORDER_YXZ: i32 = 2;
 const BASE_SPEED: f32 = 14.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
-const LOOK_SPEED_DEGREES: f32 = 10.0;
+const LOOK_SPEED_DEGREES: f32 = 12.0;
 // Rotation per unit of the game's look input. Lower is less sensitive.
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 8";
+const BUILD: &str = "build 9";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0018;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -61,7 +61,7 @@ const GAMEPLAY_CONTROL_NAMES: [&str; 26] = [
     "INPUT_VEH_MOVE_LR", "INPUT_VEH_MOVE_UD", "INPUT_VEH_HANDBRAKE", "INPUT_VEH_HORN",
     "INPUT_VEH_ATTACK", "INPUT_VEH_AIM",
 ];
-const ROLL_SPEED_DEGREES: f32 = 20.0;
+const ROLL_SPEED_DEGREES: f32 = 24.0;
 const FOV_SPEED_DEGREES: f32 = 35.0;
 
 
@@ -251,8 +251,8 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     };
 
     if !raw_mouse::start() {
-        vicehook::log("SCARLETT: Windows refused raw mouse input");
-        vicehook::notify("SCARLETT: mouse unavailable, use the arrow keys");
+        vicehook::log("SCARLETT: could not install the low-level mouse hook");
+        vicehook::notify("SCARLETT: mouse hook unavailable, use the arrow keys");
     }
 
     CAM::SET_CAM_ACTIVE(camera, true);
@@ -276,6 +276,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         previous_position: world_position,
     });
 
+    raw_mouse::set_capture_active(true);
     set_game_hud_visible(false);
     set_player_control_enabled(false);
 
@@ -347,6 +348,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
+    raw_mouse::update_context();
+
     let Some(camera) = state.as_mut() else {
         return;
     };
@@ -365,8 +368,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         camera.log_timer = 0.0;
         let (mx, my) = std::mem::take(&mut camera.mouse_total);
         let applied = std::mem::replace(&mut camera.mouse_applied_degrees, (0.0, 0.0));
-        let raw = raw_mouse::take_diagnostics();
-        input_report = Some((mx, my, x, y, applied, raw));
+        let hook = raw_mouse::take_diagnostics();
+        input_report = Some((mx, my, x, y, applied, hook));
     }
 
     // Input changes the targets; the rendered pose eases toward them below.
@@ -486,9 +489,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         let rendered_y = rendered_readback.y;
         let rendered_z = rendered_readback.z;
         vicehook::log(&format!(
-            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({sent_x:.4},{sent_y:.4},{sent_z:.4}) cam_readback_rad=({cam_x:.4},{cam_y:.4},{cam_z:.4}) rendered_rad=({rendered_x:.4},{rendered_y:.4},{rendered_z:.4}) raw={} accepted={} errors={} non_mouse={} absolute={} outside={}",
+            "SCARLETT: {BUILD} input mouse=({mx},{my}) look=({look_x_total:.3},{look_y_total:.3}) applied_mouse_deg=({:.3},{:.3}) sent_rad=({sent_x:.4},{sent_y:.4},{sent_z:.4}) cam_readback_rad=({cam_x:.4},{cam_y:.4},{cam_z:.4}) rendered_rad=({rendered_x:.4},{rendered_y:.4},{rendered_z:.4}) hook_moves={} captured={} buttons={} injected={} outside={} other={}",
             applied.0, applied.1,
-            raw.0, raw.1, raw.2, raw.3, raw.4, raw.5
+            hook.0, hook.1, hook.2, hook.3, hook.4, hook.5
         ));
     }
 }
@@ -536,6 +539,7 @@ pub unsafe extern "system" fn DllMain(
 ) -> i32 {
     match reason {
         1 => unsafe {
+            raw_mouse::set_module(module);
             sys::scriptRegister(module, Some(script_entry));
             sys::keyboardHandlerRegister(Some(scarlett_key_handler));
             sys::unloadHandlerRegister(module, Some(on_unload));
