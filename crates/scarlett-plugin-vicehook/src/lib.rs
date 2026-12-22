@@ -3,12 +3,13 @@
 
 mod menu_ui;
 mod raw_mouse;
+mod world;
 
 use scarlett_camera::{smooth_toward, translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 use std::time::Instant;
-use vicehook::natives::{CAM, ENTITY, PAD, PED, PLAYER, STREAMING};
+use vicehook::natives::{CAM, ENTITY, HUD, PAD, PED, PLAYER, STREAMING};
 use vicehook::{sys, Entity, HMODULE, Vector3};
 
 const VK_SHIFT: u32 = 0x10;
@@ -28,6 +29,7 @@ const VK_S: u32 = 0x53;
 const VK_W: u32 = 0x57;
 const VK_Z: u32 = 0x5A;
 const VK_T: u32 = 0x54;
+const VK_TAB: u32 = 0x09;
 const VK_BACK: u32 = 0x08;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_OEM_PERIOD: u32 = 0xBE;
@@ -35,10 +37,10 @@ const VK_NUMPAD_DECIMAL: u32 = 0x6E;
 const VK_RETURN: u32 = 0x0D;
 const VK_DELETE: u32 = 0x2E;
 const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
-const MENU_INPUT_KEYS: [u32; 25] = [
+const MENU_INPUT_KEYS: [u32; 26] = [
     0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
     0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
-    VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN,
+    VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, VK_TAB,
 ];
 const CAMERA_CONTROL_KEYS: [u32; 19] = [
     VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
@@ -69,7 +71,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 24";
+const BUILD: &str = "build 25";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -129,6 +131,7 @@ struct CameraState {
     boost_multiplier: f32,
     menu_open: bool,
     menu_fade: f32,
+    menu_page: usize,
     selected_setting: usize,
     editing_value: bool,
     edit_buffer: [u8; 16],
@@ -412,6 +415,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         boost_multiplier: settings.boost_multiplier,
         menu_open: false,
         menu_fade: 0.0,
+        menu_page: 0,
         selected_setting: 0,
         editing_value: false,
         edit_buffer: [0; 16],
@@ -422,7 +426,6 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     });
 
     raw_mouse::set_capture_active(true);
-    set_game_hud_visible(false);
     set_player_control_enabled(false);
 
     // Block input on the same tick as activation; do not leave a one-frame
@@ -430,7 +433,6 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     block_game_controls(false);
 
     vicehook::log("SCARLETT: detached camera enabled");
-    vicehook::notify("SCARLETT freecam enabled — Num Delete to exit");
 }
 
 fn block_game_controls(menu_open: bool) {
@@ -454,6 +456,10 @@ fn block_game_controls(menu_open: bool) {
 
     set_player_control_enabled(false);
     PLAYER::DISABLE_PLAYER_FIRING(PLAYER::GET_PLAYER_INDEX() as u64, true);
+
+    // The game can bring parts of the HUD back on its own, so hide it every tick.
+    set_game_hud_visible(false);
+    HUD::BUSYSPINNER_OFF();
 }
 
 unsafe extern "C" fn scarlett_key_handler(
@@ -574,6 +580,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         let _ = vicehook::key_pressed(VK_LEFT);
         let _ = vicehook::key_pressed(VK_RIGHT);
         let _ = vicehook::key_pressed(VK_T);
+        let _ = vicehook::key_pressed(VK_TAB);
         if vicehook::key_pressed(VK_ESCAPE) {
             camera.editing_value = false;
             camera.edit_len = 0;
@@ -605,11 +612,16 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     // Consume entry/edit keys outside text-entry mode so a press made
     // before T cannot linger and appear in the value being typed.
     for key in MENU_INPUT_KEYS {
-        if key != VK_T {
+        if key != VK_T && key != VK_TAB {
             let _ = vicehook::key_pressed(key);
         }
     }
-    if vicehook::key_pressed(VK_T) {
+    if vicehook::key_pressed(VK_TAB) {
+        camera.menu_page = 1 - camera.menu_page;
+        camera.selected_setting = 0;
+    }
+    // Only the camera's numbers can be typed.
+    if vicehook::key_pressed(VK_T) && camera.menu_page == 0 {
         camera.editing_value = true;
         camera.edit_buffer = [0; 16];
         camera.edit_len = 0;
@@ -629,7 +641,11 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     let decrease = arrow(VK_LEFT, &mut camera.repeat_left);
     let direction = f32::from(i8::from(increase) - i8::from(decrease));
     if direction != 0.0 {
-        adjust_selected_setting(camera, direction);
+        if camera.menu_page == 0 {
+            adjust_selected_setting(camera, direction);
+        } else {
+            world::adjust(camera.selected_setting, direction as i32);
+        }
     }
 }
 
@@ -644,8 +660,8 @@ fn draw_settings_menu(camera: &CameraState) {
         ratio: slider_ratio(current, minimum, maximum),
         custom: current < minimum || current > maximum,
     };
-    let menu = menu_ui::Menu {
-        rows: [
+    let camera_rows = || {
+        [
             row(
                 "Look sensitivity",
                 format!("{:.2}x", camera.look_sensitivity),
@@ -667,7 +683,16 @@ fn draw_settings_menu(camera: &CameraState) {
                 MIN_BOOST_MULTIPLIER,
                 MAX_BOOST_MULTIPLIER,
             ),
-        ],
+        ]
+    };
+    let rows = if camera.menu_page == 0 {
+        camera_rows()
+    } else {
+        world::rows().map(|(label, value, ratio)| menu_ui::Row { label, value, ratio, custom: false })
+    };
+    let menu = menu_ui::Menu {
+        rows,
+        page: camera.menu_page,
         selected: camera.selected_setting,
         typing: camera
             .editing_value
@@ -727,11 +752,6 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if enter && !camera.editing_value && camera.enter_guard <= 0.0 {
         camera.menu_open = !camera.menu_open;
         discard_menu_presses();
-        vicehook::notify(if camera.menu_open {
-            "SCARLETT camera settings opened"
-        } else {
-            "SCARLETT camera settings closed"
-        });
     }
     camera.menu_fade = menu_ui::step_fade(camera.menu_fade, camera.menu_open, delta_seconds);
     if camera.menu_open {
@@ -875,6 +895,7 @@ unsafe extern "C" fn script_entry() {
 unsafe extern "C" fn on_unload() {
     cleanup(&mut lock_state());
     release_now();
+    world::release_clock();
     vicehook::log("SCARLETT: camera restored before plugin reload");
 }
 

@@ -72,6 +72,8 @@ pub struct Row {
 
 pub struct Menu<'a> {
     pub rows: [Row; 3],
+    /// 0 is Camera, 1 is World.
+    pub page: usize,
     pub selected: usize,
     /// The text typed so far, while entering an exact value.
     pub typing: Option<&'a str>,
@@ -146,7 +148,15 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
 
     // Header.
     canvas.text("Scarlett", left, y + 0.024, 0.031, TEXT, Align::Left, Weight::Semibold);
-    canvas.text("Camera settings", left, y + 0.062, 0.016, MUTED, Align::Left, Weight::Regular);
+    for (page, name) in ["Camera", "World"].into_iter().enumerate() {
+        let tab_x = left + page as f32 * 0.082;
+        let active = page == menu.page;
+        if active {
+            canvas.fill(tab_x, y + 0.085, 0.052, 0.003, ACCENT, 0.0015);
+        }
+        canvas.text(name, tab_x, y + 0.062, 0.016, if active { TEXT } else { MUTED }, Align::Left, Weight::Semibold);
+    }
+    canvas.text("Tab  switch page", right, y + 0.066, 0.0135, MUTED, Align::Right, Weight::Regular);
     let pill = 0.132;
     canvas.fill(right - pill, y + 0.032, pill, 0.030, 0xFF2B1C2E, 0.015);
     canvas.text("Num Enter  close", right - pill / 2.0, y + 0.0385, 0.0135, 0xFF7A6EFF, Align::Centre, Weight::Semibold);
@@ -199,7 +209,9 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         None => {
             canvas.hint(left, footer + 0.004, 0.044, "↑ ↓", "Select");
             canvas.hint(left + 0.126, footer + 0.004, 0.044, "← →", "Adjust");
-            canvas.hint(left + 0.254, footer + 0.004, 0.028, "T", "Type value");
+            if menu.page == 0 {
+                canvas.hint(left + 0.254, footer + 0.004, 0.028, "T", "Type value");
+            }
         }
     }
 
@@ -284,6 +296,7 @@ mod tests {
                 row("Movement speed", "14.0 u/s", 0.12),
                 row("Shift boost", "3.00x", 0.22),
             ],
+            page: 0,
             selected: 0,
             typing,
         }
