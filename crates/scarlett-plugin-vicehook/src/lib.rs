@@ -337,26 +337,3 @@ pub unsafe extern "system" fn DllMain(
     }
     1
 }
-
-};
-
-        apply_mouse_look(&mut orientation, 1.0, 1.0);
-
-        assert!(orientation.yaw < 0.0);
-        assert!(orientation.pitch < 0.0);
-    }
-
-    #[test]
-    fn mouse_look_ignores_non_finite_input_and_clamps_axes() {
-        let mut orientation = EulerAngles {
-            yaw: 0.0,
-            pitch: 0.0,
-            roll: 0.0,
-        };
-
-        apply_mouse_look(&mut orientation, f32::NAN, 4.0);
-
-        assert_eq!(orientation.yaw, 0.0);
-        assert!((orientation.pitch + 0.5).abs() < 1e-6);
-    }
-}
