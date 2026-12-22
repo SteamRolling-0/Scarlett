@@ -120,7 +120,11 @@ pub fn set_module(module: *mut c_void) {
     PLUGIN_MODULE.store(module, Ordering::Relaxed);
 }
 
-pub fn is_game_foreground() -> bool {\n    GAME_FOREGROUND.load(Ordering::Acquire)\n}\n\npub fn take() -> (i32, i32) {
+pub fn is_game_foreground() -> bool {
+    GAME_FOREGROUND.load(Ordering::Acquire)
+}
+
+pub fn take() -> (i32, i32) {
     (DELTA_X.swap(0, Ordering::Relaxed), DELTA_Y.swap(0, Ordering::Relaxed))
 }
 
