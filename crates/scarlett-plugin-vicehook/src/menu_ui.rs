@@ -16,8 +16,8 @@ const ROW_GAP: f32 = 0.012;
 
 const TEXT: u32 = 0xF4F7F9FF;
 const MUTED: u32 = 0x8D99A8FF;
-const ACCENT: u32 = 0x7FE3B0FF;
-const ACCENT_END: u32 = 0x6FCBF5FF;
+const ACCENT: u32 = 0xFF2B1CFF;
+const ACCENT_END: u32 = 0xFF5A48FF;
 const WARNING: u32 = 0xF2C57CFF;
 
 #[derive(Clone, Copy)]
@@ -145,8 +145,8 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     canvas.text("Scarlett", left, y + 0.024, 0.031, TEXT, Align::Left, Weight::Semibold);
     canvas.text("Camera settings", left, y + 0.062, 0.016, MUTED, Align::Left, Weight::Regular);
     let pill = 0.132;
-    canvas.fill(right - pill, y + 0.032, pill, 0.030, 0x7FE3B01C, 0.015);
-    canvas.text("Num Enter  close", right - pill / 2.0, y + 0.0385, 0.0135, ACCENT, Align::Centre, Weight::Semibold);
+    canvas.fill(right - pill, y + 0.032, pill, 0.030, 0xFF2B1C2E, 0.015);
+    canvas.text("Num Enter  close", right - pill / 2.0, y + 0.0385, 0.0135, 0xFF7A6EFF, Align::Centre, Weight::Semibold);
 
     // One card per setting.
     for (index, row) in menu.rows.iter().enumerate() {
@@ -156,7 +156,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         let card_w = inner + 0.016;
         canvas.fill(card_x, top, card_w, ROW_HEIGHT, if selected { 0xFFFFFF12 } else { 0xFFFFFF07 }, 0.020);
         if selected {
-            canvas.outline(card_x, top, card_w, ROW_HEIGHT, 0x7FE3B070, 0.020);
+            canvas.outline(card_x, top, card_w, ROW_HEIGHT, 0xFF2B1C99, 0.020);
         }
 
         let text_left = left + 0.010;
@@ -179,7 +179,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         let centre_y = track_y + 0.003;
         if selected {
             let glow = 0.030;
-            canvas.fill(centre_x - glow / 2.0, centre_y - glow / 2.0, glow, glow, 0x7FE3B038, glow / 2.0);
+            canvas.fill(centre_x - glow / 2.0, centre_y - glow / 2.0, glow, glow, 0xFF2B1C4D, glow / 2.0);
         }
         canvas.fill(centre_x - knob / 2.0, centre_y - knob / 2.0, knob, knob, 0xFFFFFFFF, knob / 2.0);
     }
@@ -189,7 +189,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     match menu.typing {
         Some(typed) => {
             canvas.fill(left, footer - 0.004, inner, 0.044, 0x00000050, 0.014);
-            canvas.outline(left, footer - 0.004, inner, 0.044, 0x7FE3B0A0, 0.014);
+            canvas.outline(left, footer - 0.004, inner, 0.044, 0xFF2B1CB0, 0.014);
             canvas.text(&format!("{typed}|"), left + 0.016, footer + 0.006, 0.021, TEXT, Align::Left, Weight::Semibold);
             canvas.text("Enter apply   Esc cancel", right - 0.014, footer + 0.010, 0.0145, MUTED, Align::Right, Weight::Regular);
         }
