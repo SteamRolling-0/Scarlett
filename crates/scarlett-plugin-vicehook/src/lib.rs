@@ -34,10 +34,10 @@ const VK_NUMPAD_DECIMAL: u32 = 0x6E;
 const VK_RETURN: u32 = 0x0D;
 const VK_DELETE: u32 = 0x2E;
 const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
-const MENU_INPUT_KEYS: [u32; 28] = [
+const MENU_INPUT_KEYS: [u32; 27] = [
     0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
     0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
-    VK_OEM_PERIOD, VK_NUMPAD_DECIMAL, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, 0xBD, 0x6D,
+    VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, 0xBD, 0x6D,
 ];
 const CAMERA_CONTROL_KEYS: [u32; 19] = [
     VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
@@ -434,14 +434,6 @@ fn numpad_delete_pressed() -> bool {
     NUMPAD_DELETE_PRESSED.swap(false, Ordering::Relaxed)
 }
 
-fn selected_setting_value(camera: &CameraState) -> f32 {
-    match camera.selected_setting {
-        0 => camera.look_sensitivity,
-        1 => camera.move_speed,
-        _ => camera.boost_multiplier,
-    }
-}
-
 fn set_selected_setting_value(camera: &mut CameraState, value: f32) {
     match camera.selected_setting {
         0 => camera.look_sensitivity = value,
@@ -522,9 +514,7 @@ fn update_settings_menu(camera: &mut CameraState) {
                 append_edit_char(camera, b'0' + digit as u8);
             }
         }
-        if vicehook::key_pressed(VK_OEM_PERIOD)
-            || vicehook::key_pressed(VK_NUMPAD_DECIMAL)
-        {
+        if vicehook::key_pressed(VK_OEM_PERIOD) {
             append_edit_char(camera, b'.');
         }
 
@@ -536,6 +526,9 @@ fn update_settings_menu(camera: &mut CameraState) {
         return;
     }
 
+    // Consume Enter presses outside text-entry mode so they cannot linger
+    // and accidentally apply when the user opens the editor later.
+    let _ = vicehook::key_pressed(VK_RETURN);
     if vicehook::key_pressed(VK_T) {
         camera.editing_value = true;
         camera.edit_buffer = [0; 16];
@@ -610,6 +603,7 @@ fn draw_settings_menu(camera: &CameraState) {
         let heading = format!("{marker}{label}");
         vicehook::draw_text(&heading, 0.054, y + 0.009, 0.014, 0xB5C5D9FF);
         vicehook::draw_text(value, 0.054, y + 0.034, 0.019, 0xFFFFFFFF);
+        let ratio = *ratio;
         unsafe {
             sys::drawRect(0.250, y + 0.040, 0.180, 0.009, 0x34445FFF);
             sys::drawRect(0.250, y + 0.040, 0.180 * ratio, 0.009, 0x58B6FFFF);
