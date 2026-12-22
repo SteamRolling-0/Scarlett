@@ -11,15 +11,15 @@ pub struct MoveInput {
     pub up: f32,
 }
 
-/// Move a pose relative to its yaw and pitch, using RAGE world axes (+Y north, +Z up).
+/// Move a pose relative to its yaw, using RAGE world axes (+Y north, +Z up).
+/// Forward stays level whatever the pitch; only `input.up` changes height.
 pub fn translate_local(pose: &mut CameraPose, input: MoveInput, speed: f32, delta_seconds: f32) {
     let yaw = pose.orientation.yaw;
-    let pitch = pose.orientation.pitch;
 
     let forward = Vec3 {
-        x: -yaw.sin() * pitch.cos(),
-        y: yaw.cos() * pitch.cos(),
-        z: pitch.sin(),
+        x: -yaw.sin(),
+        y: yaw.cos(),
+        z: 0.0,
     };
     let right = Vec3 {
         x: yaw.cos(),
@@ -29,7 +29,7 @@ pub fn translate_local(pose: &mut CameraPose, input: MoveInput, speed: f32, delt
 
     let mut dx = forward.x * input.forward + right.x * input.right;
     let mut dy = forward.y * input.forward + right.y * input.right;
-    let mut dz = forward.z * input.forward + input.up;
+    let mut dz = input.up;
 
     // Prevent diagonal movement from being faster than movement on one axis.
     let magnitude = (dx * dx + dy * dy + dz * dz).sqrt();
@@ -91,6 +91,15 @@ mod tests {
         let two_steps = smooth_toward(smooth_toward(0.0, 1.0, 0.1, 0.05), 1.0, 0.1, 0.05);
         assert!((one_step - two_steps).abs() < 1e-5);
         assert!(one_step > 0.6 && one_step < 0.65);
+    }
+
+    #[test]
+    fn forward_stays_level_when_looking_down() {
+        let mut pose = CameraPose::default();
+        pose.orientation.pitch = -1.5;
+        translate_local(&mut pose, MoveInput { forward: 1.0, ..Default::default() }, 4.0, 0.5);
+        assert!((pose.position.y - 2.0).abs() < 1e-5);
+        assert_eq!(pose.position.z, 0.0);
     }
 
     #[test]
