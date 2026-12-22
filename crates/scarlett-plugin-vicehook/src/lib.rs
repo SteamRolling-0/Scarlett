@@ -1,5 +1,5 @@
 //! Initial detached-camera implementation for the ViceHook host.
- //! All native calls are made on ViceHook's game script fiber.
+//! All native calls are made on ViceHook's game script fiber.
 
 use scarlett_camera::{translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
@@ -70,6 +70,12 @@ fn joaat(value: &str) -> u32 {
     hash.wrapping_add(hash << 15)
 }
 
+fn key_axis(positive: u32, negative: u32) -> f32 {
+    let positive_value = if vicehook::key_down(positive) { 1.0 } else { 0.0 };
+    let negative_value = if vicehook::key_down(negative) { 1.0 } else { 0.0 };
+    positive_value - negative_value
+}
+
 fn cleanup(state: &mut Option<CameraState>) {
     let Some(camera) = state.take() else {
         return;
@@ -100,8 +106,8 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     }
 
     let position = CAM::GET_GAMEPLAY_CAM_COORD();
-    // GTA VI's current native catalogue and ViceHook's own code use degrees
-    // for camera Euler angles. Keep the native values unchanged at the ABI.
+    // The GTA VI camera native catalogue and ViceHook's own code use degrees
+    // for camera Euler angles. Keep native values unchanged at the ABI.
     let rotation_degrees = CAM::GET_GAMEPLAY_CAM_ROT(ROT_ORDER_ZYX);
     let fov_degrees = CAM::GET_GAMEPLAY_CAM_FOV();
     if !fov_degrees.is_finite() || !(1.0..=179.0).contains(&fov_degrees) {
@@ -158,6 +164,7 @@ fn block_game_controls() {
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if state.is_none() {
         if vicehook::key_pressed(VK_F7) {
+            unsafe { sys::blockGameKey(VK_F7 as i32) };
             enable_freecam(state);
         }
         return;
@@ -215,12 +222,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     camera.pose.orientation.roll = camera.pose.orientation.roll.clamp(-1.48, 1.48);
 
     let input = MoveInput {
-        forward: vicehook::key_down(VK_W) as u8 as f32
-            - vicehook::key_down(VK_S) as u8 as f32,
-        right: vicehook::key_down(VK_D) as u8 as f32
-            - vicehook::key_down(VK_A) as u8 as f32,
-        up: vicehook::key_down(VK_SPACE) as u8 as f32
-            - vicehook::key_down(VK_CONTROL) as u8 as f32,
+        forward: key_axis(VK_W, VK_S),
+        right: key_axis(VK_D, VK_A),
+        up: key_axis(VK_SPACE, VK_CONTROL),
     };
     let speed = BASE_SPEED
         * if vicehook::key_down(VK_SHIFT) { BOOST_MULTIPLIER } else { 1.0 };
@@ -290,6 +294,10 @@ unsafe extern "C" fn on_unload() {
     vicehook::log("SCARLETT: camera state restored before plugin reload");
 }
 
+/// # Safety
+/// Called by the Windows loader. ViceHook's registration functions must be available
+/// and the supplied module handle must be the loaded SCARLETT plugin module.
+#[allow(non_snake_case)]
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
     module: HMODULE,
