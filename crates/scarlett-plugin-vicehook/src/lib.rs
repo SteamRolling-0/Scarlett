@@ -37,7 +37,7 @@ const LOOK_SPEED_DEGREES: f32 = 10.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 5";
+const BUILD: &str = "build 6";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0006;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -356,8 +356,10 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         let (x, y) = std::mem::take(&mut camera.look_total);
         camera.log_timer = 0.0;
         let (mx, my) = std::mem::take(&mut camera.mouse_total);
+        let (raw, accepted, read_errors, non_mouse, absolute, outside) =
+            raw_mouse::take_diagnostics();
         vicehook::log(&format!(
-            "SCARLETT: {BUILD} mouse x={mx} y={my}, game look x={x:.3} y={y:.3}"
+            "SCARLETT: {BUILD} mouse x={mx} y={my}, game look x={x:.3} y={y:.3}; raw={raw} accepted={accepted} read_errors={read_errors} non_mouse={non_mouse} absolute={absolute} outside_game={outside}"
         ));
     }
 
