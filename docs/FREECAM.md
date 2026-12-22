@@ -13,7 +13,7 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 | Num Delete | Enable or disable freecam |
 | Mouse movement / right stick | Look / rotate the detached camera |
 | R | Remove roll (tilt); keeps the view direction |
-| W / S | Forward / backward, staying level |
+| W / S | Forward / backward along the camera's viewing direction, including pitch |
 | A / D | Strafe left / right |
 | Space / Ctrl | Move up / down |
 | Arrow keys | Slow keyboard look |
@@ -33,7 +33,7 @@ The game's global HUD-enable flag and minimap visibility override are disabled w
 
 Arrow-key look is 12 degrees per second, slightly faster than the previous build. Q/E roll is 24 degrees per second. Look, movement and FOV changes are smoothed, so the camera eases in and out. Mouse-look uses the same eased orientation path for steadier motion. Hold an arrow key for a gradual adjustment; use the mouse for normal camera aiming.
 
-Base movement speed is 14 game-world units per second. The current movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
+Base movement speed is 14 game-world units per second. W/S follow camera pitch: looking down and pressing W moves the camera down, while looking up and pressing W moves it up. A/D strafing stays horizontal; Space/Ctrl remain world-vertical controls. The movement controller normalizes diagonal input so diagonal flight is not faster than straight-line flight.
 
 ## Build
 
