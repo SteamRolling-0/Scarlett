@@ -35,7 +35,6 @@ const CAMERA_CONTROL_KEYS: [u32; 19] = [
     VK_A, VK_C, VK_D, VK_E, VK_Q, VK_R, VK_S, VK_W, VK_Z,
     VK_NUMPAD_DECIMAL, VK_DELETE, VK_RETURN,
 ];
-const NUMPAD_ENTER_SCAN_CODE: u8 = 0x1C;
 const ROT_ORDER_YXZ: i32 = 2;
 const DEFAULT_MOVE_SPEED: f32 = 14.0;
 const MIN_MOVE_SPEED: f32 = 2.0;
@@ -770,7 +769,6 @@ mod tests {
     fn numpad_decimal_is_the_toggle_key() {
         assert_eq!(VK_NUMPAD_DECIMAL,0x6E);
         assert_eq!(VK_RETURN, 0x0D);
-        assert_eq!(NUMPAD_ENTER_SCAN_CODE, 0x1C);
         assert_eq!(NUMPAD_DELETE_SCAN_CODE,0x53);
     }
 }
