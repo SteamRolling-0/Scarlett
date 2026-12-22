@@ -1,7 +1,6 @@
 //! Initial detached-camera implementation for the ViceHook host.
 //! All native calls are made on ViceHook's game script fiber.
 
-use core::ffi::c_void;
 use scarlett_camera::{translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
 use std::sync::Mutex;
@@ -26,14 +25,9 @@ const VK_W: u32 = 0x57;
 const VK_Z: u32 = 0x5A;
 const VK_F7: u32 = 0x76;
 const ROT_ORDER_ZYX: i32 = 2;
-const LOOK_LR_CONTROL: u32 = 1;
-const LOOK_UD_CONTROL: u32 = 2;
 const BASE_SPEED: f32 = 14.0;
 const BOOST_MULTIPLIER: f32 = 3.0;
 const LOOK_SPEED_DEGREES: f32 = 80.0;
-const MOUSE_LOOK_SENSITIVITY_DEGREES: f32 = 7.5;
-const MOUSE_LOOK_RADIANS_PER_PIXEL: f32 = 0.0025;
-const MAX_MOUSE_DELTA_PIXELS: f32 = 120.0;
 const VH_BLOCK_MOUSE: u32 = 4;
 const GAMEPLAY_CONTROLS_TO_BLOCK: [u32; 23] = [
     1, 2, 14, 15, 16, 17, 24, 25, 37, 69, 70, 140, 141, 142, 143,
@@ -46,59 +40,6 @@ const CONTROL_KEYS: [u32; 15] = [
     VK_C, VK_D, VK_E, VK_Q, VK_S, VK_W, VK_Z,
 ];
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct WinRect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct WinPoint {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
-struct ViceHookMouse {
-    size: u32,
-    x: f32,
-    y: f32,
-    inside: i32,
-    buttons: u32,
-    wheel: i32,
-}
-
-const _: () = assert!(core::mem::size_of::<ViceHookMouse>() == 24);
-
-#[link(name = "user32")]
-extern "system" {
-    fn GetForegroundWindow() -> *mut c_void;
-    fn GetClientRect(hwnd: *mut c_void, rect: *mut WinRect) -> i32;
-    fn ClientToScreen(hwnd: *mut c_void, point: *mut WinPoint) -> i32;
-    fn GetClipCursor(rect: *mut WinRect) -> i32;
-    fn ClipCursor(rect: *const WinRect) -> i32;
-    fn SetCursorPos(x: i32, y: i32) -> i32;
-    fn ShowCursor(show: i32) -> i32;
-}
-
-#[derive(Clone, Copy, Default)]
-struct MouseCapture {
-    previous_clip: WinRect,
-    has_previous_clip: bool,
-    clip_changed: bool,
-    cursor_hidden: bool,
-    active: bool,
-    native_axes: bool,
-    center_x: i32,
-    center_y: i32,
-    width: f32,
-    height: f32,
-}
-
 #[derive(Clone, Copy)]
 struct CameraState {
     handle: i32,
@@ -106,7 +47,6 @@ struct CameraState {
     pose: CameraPose,
     fov_degrees: f32,
     previous_position: Vec3,
-    mouse_capture: MouseCapture,
 }
 
 static CAMERA_STATE: Mutex<Option<CameraState>> = Mutex::new(None);
@@ -141,162 +81,6 @@ fn key_axis(positive: u32, negative: u32) -> f32 {
     positive_value - negative_value
 }
 
-fn apply_mouse_look(orientation: &mut EulerAngles, yaw_delta: f32, pitch_delta: f32) {
-    let yaw_delta = if yaw_delta.is_finite() { yaw_delta.clamp(-0.5, 0.5) } else { 0.0 };
-    let pitch_delta = if pitch_delta.is_finite() { pitch_delta.clamp(-0.5, 0.5) } else { 0.0 };
-    orientation.yaw -= yaw_delta;
-    orientation.pitch -= pitch_delta;
-}
-
-fn read_mouse_state() -> Option<ViceHookMouse> {
-    let mut mouse = ViceHookMouse {
-        size: core::mem::size_of::<ViceHookMouse>() as u32,
-        x: 0.0,
-        y: 0.0,
-        inside: 0,
-        buttons: 0,
-        wheel: 0,
-    };
-    let ok = unsafe { sys::getMouseState((&mut mouse as *mut ViceHookMouse).cast::<c_void>()) };
-    (ok != 0).then_some(mouse)
-}
-
-fn begin_mouse_capture() -> MouseCapture {
-    let mut capture = MouseCapture::default();
-    let mut previous_clip = WinRect::default();
-
-    unsafe {
-        if GetClipCursor(&mut previous_clip) != 0 {
-            capture.previous_clip = previous_clip;
-            capture.has_previous_clip = true;
-        }
-
-        let window = GetForegroundWindow();
-        if window.is_null() {
-            capture.active = true;
-            capture.native_axes = true;
-            return capture;
-        }
-
-        let mut client = WinRect::default();
-        if GetClientRect(window, &mut client) == 0 {
-            capture.active = true;
-            capture.native_axes = true;
-            return capture;
-        }
-
-        let width = client.right - client.left;
-        let height = client.bottom - client.top;
-        if width <= 0 || height <= 0 {
-            capture.active = true;
-            capture.native_axes = true;
-            return capture;
-        }
-
-        // If the host layer already pins its cursor, let the game's own look
-        // axes provide relative motion instead of fighting its cursor capture.
-        if capture.has_previous_clip
-            && previous_clip.right - previous_clip.left <= 4
-            && previous_clip.bottom - previous_clip.top <= 4
-        {
-            capture.active = true;
-            capture.native_axes = true;
-            return capture;
-        }
-
-        let mut top_left = WinPoint { x: client.left, y: client.top };
-        let mut bottom_right = WinPoint { x: client.right, y: client.bottom };
-        let mut center = WinPoint { x: width / 2, y: height / 2 };
-        if ClientToScreen(window, &mut top_left) == 0
-            || ClientToScreen(window, &mut bottom_right) == 0
-            || ClientToScreen(window, &mut center) == 0
-        {
-            capture.active = true;
-            capture.native_axes = true;
-            return capture;
-        }
-
-        let bounds = WinRect {
-            left: top_left.x,
-            top: top_left.y,
-            right: bottom_right.x,
-            bottom: bottom_right.y,
-        };
-        if ClipCursor(&bounds) == 0 {
-            capture.active = true;
-            capture.native_axes = true;
-            return capture;
-        }
-
-        capture.clip_changed = true;
-        capture.center_x = center.x;
-        capture.center_y = center.y;
-        capture.width = width as f32;
-        capture.height = height as f32;
-
-        if SetCursorPos(center.x, center.y) != 0 {
-            ShowCursor(0);
-            capture.cursor_hidden = true;
-        } else {
-            capture.native_axes = true;
-        }
-        capture.active = true;
-    }
-
-    capture
-}
-
-fn release_mouse_capture(capture: &mut MouseCapture) {
-    unsafe {
-        if capture.clip_changed && capture.has_previous_clip {
-            ClipCursor(&capture.previous_clip);
-        }
-        if capture.cursor_hidden {
-            ShowCursor(1);
-        }
-    }
-
-    *capture = MouseCapture::default();
-}
-
-fn read_mouse_delta(capture: &mut MouseCapture) -> (f32, f32) {
-    // ViceHook reports normalized cursor coordinates and the active window.
-    // When we own the cursor, recenter it every frame and turn the offset into
-    // relative mouse motion. This avoids hitting the edge of the game window.
-    let Some(mouse) = read_mouse_state() else {
-        release_mouse_capture(capture);
-        return (0.0, 0.0);
-    };
-
-    if !capture.active {
-        *capture = begin_mouse_capture();
-        return (0.0, 0.0);
-    }
-
-    if capture.native_axes {
-        let sensitivity = MOUSE_LOOK_SENSITIVITY_DEGREES.to_radians();
-        return (
-            PAD::GET_CONTROL_NORMAL(0, LOOK_LR_CONTROL) * sensitivity,
-            PAD::GET_CONTROL_NORMAL(0, LOOK_UD_CONTROL) * sensitivity,
-        );
-    }
-
-    if mouse.inside == 0 || capture.width <= 0.0 || capture.height <= 0.0 {
-        return (0.0, 0.0);
-    }
-
-    let dx = (mouse.x * capture.width - capture.width * 0.5)
-        .clamp(-MAX_MOUSE_DELTA_PIXELS, MAX_MOUSE_DELTA_PIXELS);
-    let dy = (mouse.y * capture.height - capture.height * 0.5)
-        .clamp(-MAX_MOUSE_DELTA_PIXELS, MAX_MOUSE_DELTA_PIXELS);
-
-    unsafe {
-        SetCursorPos(capture.center_x, capture.center_y);
-    }
-
-    (dx * MOUSE_LOOK_RADIANS_PER_PIXEL, dy * MOUSE_LOOK_RADIANS_PER_PIXEL)
-}
-
 fn cleanup(state: &mut Option<CameraState>) {
     let Some(mut camera) = state.take() else {
         return;
@@ -308,7 +92,6 @@ fn cleanup(state: &mut Option<CameraState>) {
         CAM::DESTROY_CAM(camera.handle, false);
     }
     STREAMING::CLEAR_FOCUS();
-    release_mouse_capture(&mut camera.mouse_capture);
 
     if camera.player.valid() && ENTITY::DOES_ENTITY_EXIST(camera.player) {
         ENTITY::FREEZE_ENTITY_POSITION(camera.player, false);
@@ -369,8 +152,6 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     ENTITY::FREEZE_ENTITY_POSITION(player, true);
     STREAMING::SET_FOCUS_POS_AND_VEL(position, Vector3::new(0.0, 0.0, 0.0));
 
-    let mouse_capture = begin_mouse_capture();
-
     *state = Some(CameraState {
         handle: camera,
         player,
@@ -389,8 +170,8 @@ fn block_game_controls() {
         unsafe { sys::blockGameKey(key as i32) };
     }
 
-    // Block clicks and the wheel at ViceHook's input layer, then suppress
-    // gameplay actions that can still be triggered by keyboard/controller.
+    // Block mouse clicks and wheel input, then suppress gameplay actions
+    // that could otherwise affect the player while the detached camera is active.
     unsafe { sys::blockGameInput(VH_BLOCK_MOUSE) };
     for control in GAMEPLAY_CONTROLS_TO_BLOCK {
         PAD::DISABLE_CONTROL_ACTION(0, control, true);
@@ -420,16 +201,6 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         return;
     }
 
-    // Sample mouse input before disabling gameplay actions below.
-    let mouse_delta = if toggle_off {
-        (0.0, 0.0)
-    } else {
-        let Some(camera) = state.as_mut() else {
-            return;
-        };
-        read_mouse_delta(&mut camera.mouse_capture)
-    };
-
     block_game_controls();
 
     if toggle_off {
@@ -455,8 +226,6 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if vicehook::key_down(VK_RIGHT) {
         camera.pose.orientation.yaw -= look_step;
     }
-
-    apply_mouse_look(&mut camera.pose.orientation, mouse_delta.0, mouse_delta.1);
 
     let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds;
     if vicehook::key_down(VK_Q) {
@@ -569,17 +338,7 @@ pub unsafe extern "system" fn DllMain(
     1
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mouse_look_uses_native_axis_directions() {
-        let mut orientation = EulerAngles {
-            yaw: 0.0,
-            pitch: 0.0,
-            roll: 0.0,
-        };
+};
 
         apply_mouse_look(&mut orientation, 1.0, 1.0);
 
