@@ -62,6 +62,14 @@ struct RawInput {
     mouse: RawMouse,
 }
 
+#[repr(C)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
 type WindowProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
 
 #[link(name = "kernel32")]
@@ -72,6 +80,7 @@ extern "system" {
 
 #[link(name = "user32")]
 extern "system" {
+    fn GetClientRect(window: *mut c_void, rect: *mut Rect) -> i32;
     fn IsWindow(window: *mut c_void) -> i32;
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
@@ -118,6 +127,19 @@ pub fn take_numpad_enter_pressed() -> bool {
 
 pub fn take() -> (i32, i32) {
     (DELTA_X.swap(0, Ordering::Relaxed), DELTA_Y.swap(0, Ordering::Relaxed))
+}
+
+/// The game window's width divided by its height; 16:9 if it can't be read.
+pub fn window_aspect() -> f32 {
+    let window = GAME_WINDOW.load(Ordering::Acquire);
+    let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+    if !window.is_null() && unsafe { GetClientRect(window, &mut rect) } != 0 {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width > 0 && height > 0 {
+            return width as f32 / height as f32;
+        }
+    }
+    16.0 / 9.0
 }
 
 /// Attach to the HWND that the game itself registered for mouse Raw Input.

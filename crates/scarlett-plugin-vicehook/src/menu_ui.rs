@@ -1,0 +1,262 @@
+//! The camera settings panel. The layout is built as a list of shapes and text,
+//! then handed to ViceHook's overlay.
+//!
+//! All layout numbers are fractions of the window *height*, so the panel keeps
+//! its proportions (and round things stay round) on any aspect ratio.
+
+use std::ffi::CString;
+use vicehook::sys;
+
+const MARGIN: f32 = 0.035;
+const WIDTH: f32 = 0.430;
+const HEIGHT: f32 = 0.500;
+const PADDING: f32 = 0.028;
+const ROW_HEIGHT: f32 = 0.098;
+const ROW_GAP: f32 = 0.012;
+
+const TEXT: u32 = 0xF4F7F9FF;
+const MUTED: u32 = 0x8D99A8FF;
+const ACCENT: u32 = 0x7FE3B0FF;
+const ACCENT_END: u32 = 0x6FCBF5FF;
+const WARNING: u32 = 0xF2C57CFF;
+
+#[derive(Clone, Copy)]
+pub enum Align {
+    Left = 0,
+    Centre = 1,
+    Right = 2,
+}
+
+#[derive(Clone, Copy)]
+pub enum Weight {
+    Regular,
+    Semibold,
+}
+
+/// One thing to draw. `x`, `y`, `w`, `h` are already window fractions.
+pub enum Shape {
+    Box {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        from: u32,
+        to: u32,
+        across: bool,
+        radius: f32,
+        /// Zero fills the box; anything above draws only its outline.
+        line: f32,
+    },
+    Text {
+        text: String,
+        x: f32,
+        y: f32,
+        size: f32,
+        rgba: u32,
+        align: Align,
+        weight: Weight,
+    },
+}
+
+pub struct Row {
+    pub label: &'static str,
+    pub value: String,
+    /// Slider position, 0 to 1.
+    pub ratio: f32,
+    /// A typed value outside the slider's range.
+    pub custom: bool,
+}
+
+pub struct Menu<'a> {
+    pub rows: [Row; 3],
+    pub selected: usize,
+    /// The text typed so far, while entering an exact value.
+    pub typing: Option<&'a str>,
+}
+
+struct Canvas {
+    aspect: f32,
+    shapes: Vec<Shape>,
+}
+
+impl Canvas {
+    #[allow(clippy::too_many_arguments)]
+    fn push_box(&mut self, x: f32, y: f32, w: f32, h: f32, from: u32, to: u32, across: bool, radius: f32, line: f32) {
+        self.shapes.push(Shape::Box {
+            x: x / self.aspect,
+            y,
+            w: w / self.aspect,
+            h,
+            from,
+            to,
+            across,
+            radius,
+            line,
+        });
+    }
+
+    fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, rgba: u32, radius: f32) {
+        self.push_box(x, y, w, h, rgba, rgba, false, radius, 0.0);
+    }
+
+    fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, rgba: u32, radius: f32) {
+        self.push_box(x, y, w, h, rgba, rgba, false, radius, 0.0012);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text(&mut self, text: &str, x: f32, y: f32, size: f32, rgba: u32, align: Align, weight: Weight) {
+        self.shapes.push(Shape::Text {
+            text: text.to_owned(),
+            x: x / self.aspect,
+            y,
+            size,
+            rgba,
+            align,
+            weight,
+        });
+    }
+
+    /// A small keycap followed by what the key does.
+    fn hint(&mut self, x: f32, y: f32, key_width: f32, key: &str, action: &str) {
+        self.fill(x, y, key_width, 0.028, 0xFFFFFF12, 0.008);
+        self.outline(x, y, key_width, 0.028, 0xFFFFFF1C, 0.008);
+        self.text(key, x + key_width / 2.0, y + 0.005, 0.015, TEXT, Align::Centre, Weight::Semibold);
+        self.text(action, x + key_width + 0.009, y + 0.005, 0.015, MUTED, Align::Left, Weight::Regular);
+    }
+}
+
+/// `aspect` is the window's width divided by its height.
+pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
+    let mut canvas = Canvas { aspect, shapes: Vec::with_capacity(64) };
+    let (x, y) = (MARGIN, MARGIN);
+    let left = x + PADDING;
+    let inner = WIDTH - PADDING * 2.0;
+    let right = left + inner;
+
+    // A soft shadow from a few faint, growing layers.
+    for step in 1..=3 {
+        let grow = step as f32 * 0.004;
+        canvas.fill(x - grow, y - grow + 0.006, WIDTH + grow * 2.0, HEIGHT + grow * 2.0, 0x00000018, 0.030 + grow);
+    }
+    canvas.push_box(x, y, WIDTH, HEIGHT, 0x1A202BF2, 0x0F131BF2, false, 0.030, 0.0);
+    canvas.outline(x, y, WIDTH, HEIGHT, 0xFFFFFF1A, 0.030);
+
+    // Header.
+    canvas.text("Scarlett", left, y + 0.024, 0.031, TEXT, Align::Left, Weight::Semibold);
+    canvas.text("Camera settings", left, y + 0.062, 0.016, MUTED, Align::Left, Weight::Regular);
+    let pill = 0.132;
+    canvas.fill(right - pill, y + 0.032, pill, 0.030, 0x7FE3B01C, 0.015);
+    canvas.text("Num Enter  close", right - pill / 2.0, y + 0.0385, 0.0135, ACCENT, Align::Centre, Weight::Semibold);
+
+    // One card per setting.
+    for (index, row) in menu.rows.iter().enumerate() {
+        let top = y + 0.100 + index as f32 * (ROW_HEIGHT + ROW_GAP);
+        let selected = index == menu.selected;
+        let card_x = left - 0.008;
+        let card_w = inner + 0.016;
+        canvas.fill(card_x, top, card_w, ROW_HEIGHT, if selected { 0xFFFFFF12 } else { 0xFFFFFF07 }, 0.020);
+        if selected {
+            canvas.outline(card_x, top, card_w, ROW_HEIGHT, 0x7FE3B070, 0.020);
+        }
+
+        let text_left = left + 0.010;
+        let text_right = right - 0.010;
+        let track = text_right - text_left;
+        let value_colour = if row.custom { WARNING } else { TEXT };
+        canvas.text(row.label, text_left, top + 0.019, 0.0175, if selected { TEXT } else { MUTED }, Align::Left, Weight::Regular);
+        canvas.text(&row.value, text_right, top + 0.014, 0.024, value_colour, Align::Right, Weight::Semibold);
+
+        let ratio = row.ratio.clamp(0.0, 1.0);
+        let track_y = top + 0.068;
+        canvas.fill(text_left, track_y, track, 0.006, 0xFFFFFF18, 0.003);
+        if ratio > 0.0 {
+            canvas.push_box(text_left, track_y, (track * ratio).max(0.006), 0.006, ACCENT, ACCENT_END, true, 0.003, 0.0);
+        }
+
+        // Round slider handle, with a glow when selected.
+        let knob = 0.018;
+        let centre_x = text_left + knob / 2.0 + (track - knob) * ratio;
+        let centre_y = track_y + 0.003;
+        if selected {
+            let glow = 0.030;
+            canvas.fill(centre_x - glow / 2.0, centre_y - glow / 2.0, glow, glow, 0x7FE3B038, glow / 2.0);
+        }
+        canvas.fill(centre_x - knob / 2.0, centre_y - knob / 2.0, knob, knob, 0xFFFFFFFF, knob / 2.0);
+    }
+
+    // Footer: key hints, or the value being typed.
+    let footer = y + 0.438;
+    match menu.typing {
+        Some(typed) => {
+            canvas.fill(left, footer - 0.004, inner, 0.044, 0x00000050, 0.014);
+            canvas.outline(left, footer - 0.004, inner, 0.044, 0x7FE3B0A0, 0.014);
+            canvas.text(&format!("{typed}|"), left + 0.016, footer + 0.006, 0.021, TEXT, Align::Left, Weight::Semibold);
+            canvas.text("Enter apply   Esc cancel", right - 0.014, footer + 0.010, 0.0145, MUTED, Align::Right, Weight::Regular);
+        }
+        None => {
+            canvas.hint(left, footer + 0.004, 0.044, "↑ ↓", "Select");
+            canvas.hint(left + 0.126, footer + 0.004, 0.044, "← →", "Adjust");
+            canvas.hint(left + 0.254, footer + 0.004, 0.028, "T", "Type value");
+        }
+    }
+
+    canvas.shapes
+}
+
+pub fn draw(menu: &Menu, aspect: f32) {
+    // ViceHook hands back the same number for a font it has already made, and
+    // -1 (drawn with its default font) if Windows has no such family.
+    let font = |weight| unsafe { sys::createFont(c"Segoe UI".as_ptr(), weight, 0) };
+    let regular = font(400);
+    let semibold = font(600);
+
+    for shape in layout(menu, aspect) {
+        match shape {
+            Shape::Box { x, y, w, h, from, to, across, radius, line } => unsafe {
+                sys::drawGradient(x, y, w, h, from, to, i32::from(across), radius, line);
+            },
+            Shape::Text { text, x, y, size, rgba, align, weight } => {
+                let Ok(text) = CString::new(text) else {
+                    continue;
+                };
+                let font = match weight {
+                    Weight::Regular => regular,
+                    Weight::Semibold => semibold,
+                };
+                unsafe { sys::drawTextFont(text.as_ptr(), x, y, size, rgba, align as i32, font) };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu(typing: Option<&str>) -> Menu<'_> {
+        let row = |label, value: &str, ratio| Row { label, value: value.into(), ratio, custom: false };
+        Menu {
+            rows: [
+                row("Look sensitivity", "1.00x", 0.17),
+                row("Movement speed", "14.0 u/s", 0.12),
+                row("Shift boost", "3.00x", 0.22),
+            ],
+            selected: 0,
+            typing,
+        }
+    }
+
+    #[test]
+    fn panel_stays_on_screen_at_common_aspect_ratios() {
+        for aspect in [4.0 / 3.0, 16.0 / 9.0, 32.0 / 9.0] {
+            for typing in [None, Some("12.5")] {
+                for shape in layout(&menu(typing), aspect) {
+                    if let Shape::Box { x, y, w, h, .. } = shape {
+                        assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
+                        assert!(x + w <= 1.0 && y + h <= 1.0);
+                    }
+                }
+            }
+        }
+    }
+}

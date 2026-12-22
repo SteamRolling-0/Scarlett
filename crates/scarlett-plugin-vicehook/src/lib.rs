@@ -1,6 +1,7 @@
 //! Initial detached-camera implementation for the ViceHook host.
 //! All native calls are made on ViceHook's game script fiber.
 
+mod menu_ui;
 mod raw_mouse;
 
 use scarlett_camera::{smooth_toward, translate_local, MoveInput};
@@ -59,7 +60,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 20";
+const BUILD: &str = "build 21";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -563,122 +564,44 @@ fn slider_ratio(value: f32, minimum: f32, maximum: f32) -> f32 {
 }
 
 fn draw_settings_menu(camera: &CameraState) {
-    // Kelvaroq-inspired telemetry HUD styling: compact typography, a deep
-    // translucent slate surface, fine dividers and restrained mint accents.
-    const PANEL_X: f32 = 0.012;
-    const PANEL_Y: f32 = 0.014;
-    const PANEL_W: f32 = 0.246;
-    const PANEL_H: f32 = 0.392;
-    const CONTENT_X: f32 = 0.022;
-    const CONTENT_W: f32 = 0.226;
-    const TRACK_X: f32 = 0.026;
-    const TRACK_W: f32 = 0.211;
-    let row_y = [0.105, 0.183, 0.261];
-
-    unsafe {
-        // Quiet dark HUD panel and its signature mint top rule.
-        sys::drawRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 0x111C2BEF);
-        sys::drawRect(PANEL_X, PANEL_Y, 0.088, 0.003, 0x83DFA7FF);
-        sys::drawRect(PANEL_X, PANEL_Y, 0.0012, PANEL_H, 0x8295A522);
-        sys::drawRect(PANEL_X + PANEL_W - 0.0012, PANEL_Y, 0.0012, PANEL_H, 0x8295A522);
-
-        // Header separator and settings section divider.
-        sys::drawRect(CONTENT_X, 0.058, CONTENT_W, 0.001, 0x9AAABA38);
-        sys::drawRect(CONTENT_X, 0.091, CONTENT_W, 0.001, 0x9AAABA38);
-
-        for (index, y) in row_y.iter().enumerate() {
-            if camera.selected_setting == index {
-                // Selected setting is indicated by a slim mint rule, not a card.
-                sys::drawRect(CONTENT_X, *y - 0.006, 0.0018, 0.064, 0x83DFA7FF);
-                sys::drawRect(CONTENT_X + 0.004, *y - 0.006, CONTENT_W - 0.004, 0.064, 0x263C3A55);
-            }
-            if index < 2 {
-                sys::drawRect(CONTENT_X + 0.004, *y + 0.068, CONTENT_W - 0.004, 0.001, 0x9AAABA2C);
-            }
-        }
-
-        sys::drawRect(CONTENT_X, 0.343, CONTENT_W, 0.001, 0x9AAABA38);
-    }
-
-    // Brand line, mode badge and close hint mirror the reference overlay's
-    // compact identity strip without reusing Kelvaroq's logo or name.
-    unsafe {
-        sys::drawRect(0.022, 0.027, 0.009, 0.014, 0x83DFA7FF);
-        sys::drawRect(0.022, 0.027, 0.003, 0.014, 0xD6F5E3FF);
-        sys::drawRect(0.092, 0.026, 0.049, 0.017, 0x244B39D8);
-    }
-    vicehook::draw_text("SCARLETT", 0.036, 0.027, 0.012, 0xEAF0F4FF);
-    vicehook::draw_text("ADVANCED", 0.096, 0.030, 0.0075, 0x8FE0AEFF);
-    vicehook::draw_text("NUM ENTER", 0.195, 0.030, 0.0075, 0xA4B0BCFF);
-
-    vicehook::draw_text("CAMERA SETTINGS", 0.023, 0.069, 0.009, 0xA9B6C2FF);
-    vicehook::draw_text("LIVE PARAMETERS", 0.169, 0.069, 0.007, 0x718594FF);
-
-    let rows = [
-        (
-            "LOOK SENSITIVITY",
-            format!("{:.2}x", camera.look_sensitivity),
-            slider_ratio(camera.look_sensitivity, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY),
-            camera.look_sensitivity < MIN_LOOK_SENSITIVITY || camera.look_sensitivity > MAX_LOOK_SENSITIVITY,
-        ),
-        (
-            "MOVEMENT SPEED",
-            format!("{:.1} u/s", camera.move_speed),
-            slider_ratio(camera.move_speed, MIN_MOVE_SPEED, MAX_MOVE_SPEED),
-            camera.move_speed < MIN_MOVE_SPEED || camera.move_speed > MAX_MOVE_SPEED,
-        ),
-        (
-            "SHIFT BOOST",
-            format!("{:.2}x", camera.boost_multiplier),
-            slider_ratio(camera.boost_multiplier, MIN_BOOST_MULTIPLIER, MAX_BOOST_MULTIPLIER),
-            camera.boost_multiplier < MIN_BOOST_MULTIPLIER || camera.boost_multiplier > MAX_BOOST_MULTIPLIER,
-        ),
-    ];
-
-    for (index, ((label, value, ratio, custom_range), y)) in rows.iter().zip(row_y).enumerate() {
-        let label_color = if camera.selected_setting == index {
-            0xDCE8E2FF
-        } else {
-            0xA4B1BDFF
-        };
-        let value_color = if *custom_range { 0xE4BD72FF } else { 0xEDF3F6FF };
-
-        vicehook::draw_text(label, 0.027, y, 0.0085, label_color);
-        vicehook::draw_text(value, 0.193, y - 0.002, 0.0105, value_color);
-
-        let ratio = *ratio;
-        let knob_x = (TRACK_X + TRACK_W * ratio - 0.0015)
-            .clamp(TRACK_X, TRACK_X + TRACK_W - 0.003);
-        unsafe {
-            sys::drawRect(TRACK_X, y + 0.036, TRACK_W, 0.0032, 0x52616DFF);
-            if ratio > 0.0 {
-                sys::drawRect(TRACK_X, y + 0.036, TRACK_W * ratio, 0.0032, 0x80DDA6FF);
-            }
-            sys::drawRect(knob_x, y + 0.0325, 0.003, 0.010, 0xD5E9DCFF);
-        }
-    }
-
-    if camera.editing_value {
-        let typed = core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("");
-        let entry = format!("VALUE  {typed}_   ENTER APPLY   ESC CANCEL");
-        vicehook::draw_text(&entry, 0.023, 0.354, 0.0075, 0xDDE8E0FF);
-    } else {
-        vicehook::draw_text(
-            "UP / DOWN  SELECT",
-            0.023,
-            0.355,
-            0.0075,
-            0xA5B2BDFF,
-        );
-        vicehook::draw_text(
-            "LEFT / RIGHT  ADJUST     T  TYPE VALUE",
-            0.023,
-            0.374,
-            0.007,
-            0x80919FFF,
-        );
-    }
+    let row = |label, value: String, current: f32, minimum: f32, maximum: f32| menu_ui::Row {
+        label,
+        value,
+        ratio: slider_ratio(current, minimum, maximum),
+        custom: current < minimum || current > maximum,
+    };
+    let menu = menu_ui::Menu {
+        rows: [
+            row(
+                "Look sensitivity",
+                format!("{:.2}x", camera.look_sensitivity),
+                camera.look_sensitivity,
+                MIN_LOOK_SENSITIVITY,
+                MAX_LOOK_SENSITIVITY,
+            ),
+            row(
+                "Movement speed",
+                format!("{:.1} u/s", camera.move_speed),
+                camera.move_speed,
+                MIN_MOVE_SPEED,
+                MAX_MOVE_SPEED,
+            ),
+            row(
+                "Shift boost",
+                format!("{:.2}x", camera.boost_multiplier),
+                camera.boost_multiplier,
+                MIN_BOOST_MULTIPLIER,
+                MAX_BOOST_MULTIPLIER,
+            ),
+        ],
+        selected: camera.selected_setting,
+        typing: camera
+            .editing_value
+            .then(|| core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("")),
+    };
+    menu_ui::draw(&menu, raw_mouse::window_aspect());
 }
+
 fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if state.is_none() {
         if numpad_delete_pressed() {
