@@ -1,7 +1,11 @@
 //! Records the game's monitor to an MP4 while a camera path plays.
 //!
-//! The picture is copied from the screen on its own thread, so the game is not
-//! held up, and encoded to H.264 by Windows Media Foundation. There is no sound.
+//! The picture is copied from the screen on its own thread and encoded to H.264
+//! by Windows Media Foundation. There is no sound.
+//!
+//! While recording, the game and camera run at `RENDER_SPEED`, and the video is
+//! timed to match. That gives the PC several times longer for every frame, so
+//! the finished video keeps its frame rate even when the game could not.
 
 use crate::raw_mouse::Rect;
 use core::ffi::c_void;
@@ -10,15 +14,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const FRAMES_PER_SECOND: u32 = 30;
+/// How fast the world runs while recording: a quarter of normal.
+pub const RENDER_SPEED: f32 = 0.25;
+
+/// A size and frame rate offered in the menu. The width follows the monitor's shape.
+pub struct Format {
+    pub name: &'static str,
+    height: i32,
+    frames_per_second: u32,
+}
+
+pub const FORMATS: [Format; 5] = [
+    Format { name: "1080p · 30 fps", height: 1080, frames_per_second: 30 },
+    Format { name: "1080p · 60 fps", height: 1080, frames_per_second: 60 },
+    Format { name: "1440p · 60 fps", height: 1440, frames_per_second: 60 },
+    Format { name: "4K · 30 fps", height: 2160, frames_per_second: 30 },
+    Format { name: "4K · 60 fps", height: 2160, frames_per_second: 60 },
+];
 /// Media Foundation counts time in units of 100 nanoseconds.
 const TICKS_PER_SECOND: i64 = 10_000_000;
-// The largest picture H.264 encoders reliably take.
+// The widest picture H.264 encoders reliably take.
 const MAX_WIDTH: i32 = 3840;
-const MAX_HEIGHT: i32 = 2160;
-const BITS_PER_SECOND_AT_1080P: u64 = 40_000_000;
-const MAX_BITS_PER_SECOND: u64 = 100_000_000;
-const MAX_LENGTH: Duration = Duration::from_secs(600);
+const BITS_PER_SECOND_AT_1080P30: u64 = 40_000_000;
+const MAX_BITS_PER_SECOND: u64 = 120_000_000;
+// Real time, which is four times the length of the video.
+const MAX_LENGTH: Duration = Duration::from_secs(25 * 60);
 
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
@@ -202,7 +222,7 @@ fn set_pair(object: &Com, key: &Guid, high: u32, low: u32) -> Result<(), String>
     }
 }
 
-fn video_type(format: &Guid, width: u32, height: u32) -> Result<Com, String> {
+fn video_type(format: &Guid, width: u32, height: u32, frames_per_second: u32) -> Result<Com, String> {
     let media = Com::created(|out| unsafe { MFCreateMediaType(out) }, "Creating a video type")?;
     unsafe {
         let set: unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid) -> i32 = media.method(SET_GUID);
@@ -211,7 +231,7 @@ fn video_type(format: &Guid, width: u32, height: u32) -> Result<Com, String> {
     }
     set_u32(&media, &MF_MT_INTERLACE_MODE, PROGRESSIVE)?;
     set_pair(&media, &MF_MT_FRAME_SIZE, width, height)?;
-    set_pair(&media, &MF_MT_FRAME_RATE, FRAMES_PER_SECOND, 1)?;
+    set_pair(&media, &MF_MT_FRAME_RATE, frames_per_second, 1)?;
     set_pair(&media, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
     Ok(media)
 }
@@ -222,6 +242,7 @@ struct Mp4 {
     writer: Com,
     stream: u32,
     frame_bytes: u32,
+    frames_per_second: u32,
     /// Whether the sharper settings were accepted.
     best: bool,
 }
@@ -229,14 +250,14 @@ struct Mp4 {
 impl Mp4 {
     /// Tries the graphics card's encoder and the sharper H.264 profile first,
     /// then plain settings for machines that refuse them.
-    fn create(file: &Path, width: u32, height: u32) -> Result<Self, String> {
-        Self::open(file, width, height, true).or_else(|_| {
+    fn create(file: &Path, width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        Self::open(file, width, height, fps, true).or_else(|_| {
             let _ = std::fs::remove_file(file);
-            Self::open(file, width, height, false)
+            Self::open(file, width, height, fps, false)
         })
     }
 
-    fn open(file: &Path, width: u32, height: u32, best: bool) -> Result<Self, String> {
+    fn open(file: &Path, width: u32, height: u32, fps: u32, best: bool) -> Result<Self, String> {
         let attributes = Com::created(|out| unsafe { MFCreateAttributes(out, 1) }, "Creating video options")?;
         set_u32(&attributes, &MF_ENABLE_HARDWARE, u32::from(best))?;
         let url: Vec<u16> = file.to_string_lossy().encode_utf16().chain(Some(0)).collect();
@@ -247,14 +268,16 @@ impl Mp4 {
             "Creating the video file",
         )?;
 
-        let output = video_type(&MF_VIDEO_FORMAT_H264, width, height)?;
+        let output = video_type(&MF_VIDEO_FORMAT_H264, width, height, fps)?;
         let pixels = u64::from(width) * u64::from(height);
-        let bitrate = (BITS_PER_SECOND_AT_1080P * pixels / (1920 * 1080)).clamp(4_000_000, MAX_BITS_PER_SECOND);
+        // Twice the frames need about half as many bits again.
+        let at_30 = BITS_PER_SECOND_AT_1080P30 * pixels / (1920 * 1080);
+        let bitrate = (at_30 * u64::from(fps + 30) / 60).clamp(4_000_000, MAX_BITS_PER_SECOND);
         set_u32(&output, &MF_MT_AVG_BITRATE, bitrate as u32)?;
         if best {
             set_u32(&output, &MF_MT_MPEG2_PROFILE, H264_HIGH_PROFILE)?;
         }
-        let input = video_type(&MF_VIDEO_FORMAT_RGB32, width, height)?;
+        let input = video_type(&MF_VIDEO_FORMAT_RGB32, width, height, fps)?;
         // A negative stride says the bottom row comes first.
         set_u32(&input, &MF_MT_DEFAULT_STRIDE, (-(width as i32 * 4)) as u32)?;
 
@@ -268,7 +291,7 @@ impl Mp4 {
             let begin: unsafe extern "system" fn(*mut c_void) -> i32 = writer.method(5);
             check(begin(writer.0), "Starting the video")?;
         }
-        Ok(Self { writer, stream, frame_bytes: width * height * 4, best })
+        Ok(Self { writer, stream, frame_bytes: width * height * 4, frames_per_second: fps, best })
     }
 
     fn write(&mut self, frame: &[u8], time: i64) -> Result<(), String> {
@@ -296,7 +319,7 @@ impl Mp4 {
             let set_time: unsafe extern "system" fn(*mut c_void, i64) -> i32 = sample.method(36);
             check(set_time(sample.0, time), "Timing a frame")?;
             let set_duration: unsafe extern "system" fn(*mut c_void, i64) -> i32 = sample.method(38);
-            check(set_duration(sample.0, TICKS_PER_SECOND / i64::from(FRAMES_PER_SECOND)), "Timing a frame")?;
+            check(set_duration(sample.0, TICKS_PER_SECOND / i64::from(self.frames_per_second)), "Timing a frame")?;
             let write: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32 = self.writer.method(6);
             check(write(self.writer.0, self.stream, sample.0), "Writing a frame")
         }
@@ -348,11 +371,10 @@ struct Grabber {
     height: i32,
 }
 
-/// The size of the video for a monitor: its own, up to 4K, and even both ways.
-fn video_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = (f64::from(MAX_WIDTH) / f64::from(width.max(1)))
-        .min(f64::from(MAX_HEIGHT) / f64::from(height.max(1)))
-        .min(1.0);
+/// The video's size: the chosen height in the monitor's shape, even both ways.
+fn video_size(width: i32, height: i32, target_height: i32) -> (i32, i32) {
+    let scale = (f64::from(target_height) / f64::from(height.max(1)))
+        .min(f64::from(MAX_WIDTH) / f64::from(width.max(1)));
     let even = |side: i32| ((f64::from(side) * scale).round() as i32 / 2 * 2).max(2);
     (even(width), even(height))
 }
@@ -374,9 +396,9 @@ fn monitor_area(window: *mut c_void) -> Option<(Point, i32, i32)> {
 }
 
 impl Grabber {
-    fn new(window: *mut c_void) -> Result<Self, String> {
+    fn new(window: *mut c_void, target_height: i32) -> Result<Self, String> {
         let (_, screen_width, screen_height) = monitor_area(window).ok_or("The game's monitor was not found")?;
-        let (width, height) = video_size(screen_width, screen_height);
+        let (width, height) = video_size(screen_width, screen_height, target_height);
         let mut grabber = Self {
             window,
             screen: core::ptr::null_mut(),
@@ -475,21 +497,27 @@ pub struct Video {
     pub details: String,
 }
 
-fn record(window: *mut c_void, stop: &AtomicBool) -> Result<Video, String> {
+fn record(window: *mut c_void, format: &Format, stop: &AtomicBool) -> Result<Video, String> {
     // Without this, display scaling can report a smaller screen than there is.
     unsafe { SetThreadDpiAwarenessContext(REAL_PIXELS) };
     // Dropped last, after everything that uses it.
     let _media = Media::start()?;
-    let mut grabber = Grabber::new(window)?;
+    let mut grabber = Grabber::new(window, format.height)?;
     let file = new_file()?;
-    let mut video = Mp4::create(&file, grabber.width as u32, grabber.height as u32)?;
+    let mut video = Mp4::create(
+        &file,
+        grabber.width as u32,
+        grabber.height as u32,
+        format.frames_per_second,
+    )?;
 
-    let frame_length = Duration::from_secs(1) / FRAMES_PER_SECOND;
+    // Real time between frames; the world only moves a quarter as far in it.
+    let frame_length = Duration::from_secs_f32(1.0 / (format.frames_per_second as f32 * RENDER_SPEED));
     let started = Instant::now();
     let mut next = started;
     let mut frames = 0u32;
     while !stop.load(Ordering::Acquire) && started.elapsed() < MAX_LENGTH {
-        let time = (started.elapsed().as_nanos() / 100) as i64;
+        let time = (started.elapsed().as_secs_f64() * f64::from(RENDER_SPEED) * TICKS_PER_SECOND as f64) as i64;
         if let Some(frame) = grabber.grab() {
             video.write(frame, time)?;
             frames += 1;
@@ -506,10 +534,11 @@ fn record(window: *mut c_void, stop: &AtomicBool) -> Result<Video, String> {
     let encoder = if video.best { "high quality" } else { "basic" };
     video.finish()?;
     let details = format!(
-        "{}x{}, {frames} frames in {:.1} s, {encoder} encoder settings",
+        "{}x{} at {} fps, {frames} frames for {:.1} s of video, {encoder} encoder settings",
         grabber.width,
         grabber.height,
-        started.elapsed().as_secs_f32()
+        format.frames_per_second,
+        started.elapsed().as_secs_f32() * RENDER_SPEED
     );
     Ok(Video { file, details })
 }
@@ -525,8 +554,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Starts recording `window`. The outcome arrives through `take_result`.
-pub fn start(window: *mut c_void) -> Result<(), String> {
+/// Whether frames are being captured, so the world should be slowed.
+pub fn is_capturing() -> bool {
+    lock(&JOB)
+        .as_ref()
+        .is_some_and(|job| !job.stop.load(Ordering::Acquire) && lock(&job.result).is_none())
+}
+
+/// Starts recording `window` in `FORMATS[format]`. The outcome arrives through
+/// `take_result`.
+pub fn start(window: *mut c_void, format: usize) -> Result<(), String> {
+    let format = FORMATS.get(format).ok_or("Unknown video format")?;
     let mut job = lock(&JOB);
     if job.is_some() {
         return Err("Still saving the last video".to_owned());
@@ -538,7 +576,7 @@ pub fn start(window: *mut c_void) -> Result<(), String> {
     std::thread::Builder::new()
         .name("scarlett-recorder".to_owned())
         .spawn(move || {
-            let recorded = std::panic::catch_unwind(|| record(window as *mut c_void, &stop_flag))
+            let recorded = std::panic::catch_unwind(|| record(window as *mut c_void, format, &stop_flag))
                 .unwrap_or_else(|_| Err("The recorder stopped unexpectedly".to_owned()));
             *lock(&outcome) = Some(recorded);
         })
@@ -580,11 +618,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn video_size_is_even_and_at_most_1080p() {
-        assert_eq!(video_size(1920, 1080), (1920, 1080));
-        assert_eq!(video_size(2560, 1440), (2560, 1440));
-        assert_eq!(video_size(1281, 721), (1280, 720));
-        assert_eq!(video_size(5120, 1440), (3840, 1080));
+    fn video_size_follows_the_monitor_shape() {
+        assert_eq!(video_size(1920, 1080, 1080), (1920, 1080));
+        assert_eq!(video_size(1920, 1080, 2160), (3840, 2160));
+        assert_eq!(video_size(2560, 1440, 1080), (1920, 1080));
+        assert_eq!(video_size(3440, 1440, 1440), (3440, 1440));
+        assert_eq!(video_size(5120, 1440, 2160), (3840, 1080));
         assert_eq!(file_name([2026, 3, 0, 4, 5, 6, 7, 0]), "scarlett_2026-03-04_05-06-07.mp4");
     }
 
@@ -592,16 +631,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn writes_a_playable_mp4_up_to_4k() {
-        for (width, height) in [(640, 360), (2560, 1440), (3840, 2160)] {
+        for (width, height, fps) in [(640, 360, 30), (2560, 1440, 60), (3840, 2160, 60)] {
             let file = std::env::temp_dir().join(format!("scarlett-test-{}-{width}.mp4", std::process::id()));
             {
                 let _media = Media::start().expect("Media Foundation");
-                let mut video = Mp4::create(&file, width, height).expect("an H.264 writer");
+                let mut video = Mp4::create(&file, width, height, fps).expect("an H.264 writer");
                 let mut frame = vec![0u8; (width * height * 4) as usize];
                 for index in 0..10i64 {
                     frame.fill((index * 25) as u8);
                     video
-                        .write(&frame, index * TICKS_PER_SECOND / i64::from(FRAMES_PER_SECOND))
+                        .write(&frame, index * TICKS_PER_SECOND / i64::from(fps))
                         .expect("a frame");
                 }
                 video.finish().expect("a finished file");

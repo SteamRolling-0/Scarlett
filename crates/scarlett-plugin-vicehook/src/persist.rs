@@ -23,8 +23,9 @@ pub struct Saved {
     pub path_duration: f32,
     pub path_delay: f32,
     pub path_smooth: bool,
-    /// Save a video while the path plays.
-    pub path_record: bool,
+    /// The video saved while the path plays: 0 for none, otherwise one more than
+    /// its place in `recorder::FORMATS`.
+    pub video: usize,
 }
 
 fn line(name: &str, number: usize, spot: &Spot) -> String {
@@ -38,11 +39,11 @@ pub fn encode(saved: &Saved) -> String {
         saved.look_sensitivity, saved.move_speed, saved.boost_multiplier
     );
     text += &format!(
-        "path_duration={}\npath_delay={}\npath_smooth={}\npath_record={}\n",
+        "path_duration={}\npath_delay={}\npath_smooth={}\nvideo={}\n",
         saved.path_duration,
         saved.path_delay,
         i32::from(saved.path_smooth),
-        i32::from(saved.path_record)
+        saved.video
     );
     for (name, list) in [("spot", &saved.spots[..]), ("point", &saved.path[..])] {
         for (index, spot) in list.iter().enumerate() {
@@ -73,7 +74,7 @@ pub fn decode(text: &str, defaults: Saved, limits: [(f32, f32); 3]) -> Saved {
             ("path_duration", [number]) => saved.path_duration = number.clamp(DURATION_LIMITS.0, DURATION_LIMITS.1),
             ("path_delay", [number]) => saved.path_delay = number.clamp(DELAY_LIMITS.0, DELAY_LIMITS.1),
             ("path_smooth", [number]) => saved.path_smooth = *number != 0.0,
-            ("path_record", [number]) => saved.path_record = *number != 0.0,
+            ("video", [number]) => saved.video = (number.max(0.0) as usize).min(crate::recorder::FORMATS.len()),
             (name, &[x, y, z, yaw, pitch, roll, fov_degrees]) => {
                 let (list, number) = match (name.strip_prefix("spot"), name.strip_prefix("point")) {
                     (Some(number), _) => (&mut saved.spots[..], number),
@@ -140,7 +141,7 @@ mod tests {
         path_duration: 10.0,
         path_delay: 3.0,
         path_smooth: true,
-        path_record: false,
+        video: 0,
     };
 
     #[test]

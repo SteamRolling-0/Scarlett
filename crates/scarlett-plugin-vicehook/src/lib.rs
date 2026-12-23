@@ -14,7 +14,7 @@ use scarlett_camera::{smooth_toward, translate_local, MoveInput};
 use scarlett_core::{CameraPose, EulerAngles, Vec3};
 use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 use std::time::Instant;
-use vicehook::natives::{CAM, ENTITY, HUD, PAD, PED, PLAYER, STREAMING};
+use vicehook::natives::{CAM, ENTITY, HUD, MISC, PAD, PED, PLAYER, STREAMING};
 use vicehook::{sys, Entity, HMODULE, Vector3};
 
 const VK_SHIFT: u32 = 0x10;
@@ -81,7 +81,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 34";
+const BUILD: &str = "build 35";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -185,6 +185,8 @@ struct CameraState {
     playing: Option<f32>,
     /// Whether this run of the path has already tried to start a video.
     recording_started: bool,
+    /// Whether the world is currently slowed for recording.
+    slowed: bool,
 }
 
 /// Menu settings and camera spots; read from disk the first time they're needed.
@@ -202,7 +204,7 @@ fn saved() -> persist::Saved {
             path_duration: 10.0,
             path_delay: 3.0,
             path_smooth: true,
-            path_record: false,
+            video: 0,
         };
         persist::load(defaults, [TYPED_LOOK_LIMITS, TYPED_SPEED_LIMITS, TYPED_BOOST_LIMITS])
     })
@@ -353,9 +355,10 @@ fn cleanup(state: &mut Option<CameraState>) {
     recorder::stop();
     STREAMING::CLEAR_HD_AREA();
     raw_mouse::stop();
-    let Some(camera) = state.take() else {
+    let Some(mut camera) = state.take() else {
         return;
     };
+    restore_speed(&mut camera);
 
     save_settings(&camera);
 
@@ -499,6 +502,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         player_hidden: false,
         playing: None,
         recording_started: false,
+        slowed: false,
     });
 
     raw_mouse::set_capture_active(true);
@@ -687,7 +691,9 @@ fn start_playback(camera: &mut CameraState) {
 }
 
 fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
-    let elapsed = elapsed + delta_seconds;
+    // The camera slows with the world while frames are being captured.
+    let speed = if recorder::is_capturing() { recorder::RENDER_SPEED } else { 1.0 };
+    let elapsed = elapsed + delta_seconds * speed;
     let Some((view, finished)) = playback::view_at(&saved(), elapsed) else {
         camera.playing = None;
         return;
@@ -721,7 +727,9 @@ fn use_path(camera: &mut CameraState, direction: i32, fresh_right: bool) {
             value.path_delay = (value.path_delay + step).clamp(minimum, maximum);
         }
         ROW_SMOOTH => value.path_smooth = direction > 0,
-        ROW_RECORD => value.path_record = direction > 0,
+        ROW_RECORD => {
+            value.video = value.video.saturating_add_signed(direction as isize).min(recorder::FORMATS.len());
+        }
         _ if !fresh_right => return,
         ROW_ADD_POINT => match value.path.get_mut(count) {
             Some(slot) => *slot = Some(current_view(camera)),
@@ -1034,7 +1042,10 @@ fn draw_settings_menu(camera: &CameraState) {
                 slider_ratio(value.path_delay, persist::DELAY_LIMITS.0, persist::DELAY_LIMITS.1),
             ),
             action("Smooth Start & Stop", if value.path_smooth { "On" } else { "Off" }.to_owned()),
-            action("Record Video", if value.path_record { "On" } else { "Off" }.to_owned()),
+            action(
+                "Video",
+                value.video.checked_sub(1).map_or("Off", |index| recorder::FORMATS[index].name).to_owned(),
+            ),
             action("Play Path (P)", ready.clone()),
             action("Export to CSV", ready),
         ]
@@ -1063,19 +1074,34 @@ fn update_recording(camera: &mut CameraState) {
     let Some(elapsed) = camera.playing else {
         recorder::stop();
         STREAMING::CLEAR_HD_AREA();
+        restore_speed(camera);
         return;
     };
     let value = saved();
-    // From the start delay on, so scenery has time to load before recording.
-    if value.path_record {
-        STREAMING::SET_HD_AREA(game_vector(camera.pose.position), HD_AREA_METRES);
-    }
-    if !value.path_record || camera.recording_started || elapsed < value.path_delay || camera.menu_fade > 0.0 {
+    let Some(format) = value.video.checked_sub(1) else {
         return;
+    };
+    // From the start delay on, so scenery has time to load before recording.
+    STREAMING::SET_HD_AREA(game_vector(camera.pose.position), HD_AREA_METRES);
+    if !camera.recording_started && elapsed >= value.path_delay && camera.menu_fade <= 0.0 {
+        camera.recording_started = true;
+        if let Err(reason) = recorder::start(raw_mouse::game_window(), format) {
+            vicehook::notify(&format!("SCARLETT: {reason}"));
+        }
     }
-    camera.recording_started = true;
-    if let Err(reason) = recorder::start(raw_mouse::game_window()) {
-        vicehook::notify(&format!("SCARLETT: {reason}"));
+    if recorder::is_capturing() {
+        MISC::SET_TIME_SCALE(recorder::RENDER_SPEED);
+        camera.slowed = true;
+    } else {
+        restore_speed(camera);
+    }
+}
+
+/// Puts the world back to normal speed, if recording slowed it.
+fn restore_speed(camera: &mut CameraState) {
+    if camera.slowed {
+        MISC::SET_TIME_SCALE(1.0);
+        camera.slowed = false;
     }
 }
 
