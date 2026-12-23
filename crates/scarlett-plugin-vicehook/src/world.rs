@@ -72,10 +72,10 @@ fn switch(label: &'static str, on: bool) -> Shown {
 
 pub fn weather_rows() -> [Shown; 2] {
     let state = *world();
-    let weather = state.weather.checked_sub(1).map_or("Game default", |index| WEATHERS[index].0);
+    let weather = state.weather.checked_sub(1).map_or("Game Default", |index| WEATHERS[index].0);
     [
         ("Conditions", weather.to_owned(), state.weather as f32 / WEATHERS.len() as f32),
-        switch("Freeze weather", state.weather_frozen),
+        switch("Freeze Weather", state.weather_frozen),
     ]
 }
 
