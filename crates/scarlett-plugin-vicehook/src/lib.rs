@@ -1,6 +1,7 @@
 //! Initial detached-camera implementation for the ViceHook host.
 //! All native calls are made on ViceHook's game script fiber.
 
+mod blips;
 mod menu_ui;
 mod raw_mouse;
 mod world;
@@ -55,6 +56,7 @@ const TYPED_BOOST_LIMITS: (f32, f32) = (0.1, 50.0);
 // Holding Left or Right repeats after the delay, once per interval.
 const REPEAT_DELAY_SECONDS: f32 = 0.35;
 const REPEAT_INTERVAL_SECONDS: f32 = 0.05;
+const WEATHER_REPEAT_SECONDS: f32 = 0.18;
 // The keypad Enter that applies a typed value can be reported twice.
 const ENTER_GUARD_SECONDS: f32 = 0.25;
 const DEFAULT_MOVE_SPEED: f32 = 14.0;
@@ -71,7 +73,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 25";
+const BUILD: &str = "build 26";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -292,6 +294,7 @@ fn cleanup(state: &mut Option<CameraState>) {
         boost_multiplier: camera.boost_multiplier,
     };
 
+    blips::restore();
     set_player_control_enabled(true);
     set_game_hud_visible(true);
 
@@ -617,7 +620,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         }
     }
     if vicehook::key_pressed(VK_TAB) {
-        camera.menu_page = 1 - camera.menu_page;
+        camera.menu_page = (camera.menu_page + 1) % menu_ui::PAGES.len();
         camera.selected_setting = 0;
     }
     // Only the camera's numbers can be typed.
@@ -640,11 +643,20 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     let increase = arrow(VK_RIGHT, &mut camera.repeat_right);
     let decrease = arrow(VK_LEFT, &mut camera.repeat_left);
     let direction = f32::from(i8::from(increase) - i8::from(decrease));
+    // Step through the long list of weather types slowly enough to see each.
+    if camera.menu_page == 1 && camera.selected_setting == 0 {
+        if increase {
+            camera.repeat_right = camera.repeat_right.max(WEATHER_REPEAT_SECONDS);
+        }
+        if decrease {
+            camera.repeat_left = camera.repeat_left.max(WEATHER_REPEAT_SECONDS);
+        }
+    }
     if direction != 0.0 {
-        if camera.menu_page == 0 {
-            adjust_selected_setting(camera, direction);
-        } else {
-            world::adjust(camera.selected_setting, direction as i32);
+        match camera.menu_page {
+            0 => adjust_selected_setting(camera, direction),
+            1 => world::adjust_weather(camera.selected_setting, direction as i32),
+            _ => world::adjust_time(camera.selected_setting, direction as i32),
         }
     }
 }
@@ -664,31 +676,32 @@ fn draw_settings_menu(camera: &CameraState) {
         [
             row(
                 "Look sensitivity",
-                format!("{:.2}x", camera.look_sensitivity),
+                format!("{:.2}×", camera.look_sensitivity),
                 camera.look_sensitivity,
                 MIN_LOOK_SENSITIVITY,
                 MAX_LOOK_SENSITIVITY,
             ),
             row(
                 "Movement speed",
-                format!("{:.1} u/s", camera.move_speed),
+                format!("{:.1} m/s", camera.move_speed),
                 camera.move_speed,
                 MIN_MOVE_SPEED,
                 MAX_MOVE_SPEED,
             ),
             row(
                 "Shift boost",
-                format!("{:.2}x", camera.boost_multiplier),
+                format!("{:.2}×", camera.boost_multiplier),
                 camera.boost_multiplier,
                 MIN_BOOST_MULTIPLIER,
                 MAX_BOOST_MULTIPLIER,
             ),
         ]
     };
-    let rows = if camera.menu_page == 0 {
-        camera_rows()
-    } else {
-        world::rows().map(|(label, value, ratio)| menu_ui::Row { label, value, ratio, custom: false })
+    let shown = |(label, value, ratio)| menu_ui::Row { label, value, ratio, custom: false };
+    let rows = match camera.menu_page {
+        0 => camera_rows(),
+        1 => world::weather_rows().map(shown),
+        _ => world::time_rows().map(shown),
     };
     let menu = menu_ui::Menu {
         rows,
@@ -761,6 +774,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if camera.menu_fade > 0.0 {
         draw_settings_menu(camera);
     }
+
+    blips::update(delta_seconds);
 
     let (mouse_x, mouse_y) = raw_mouse::take();
 
@@ -895,7 +910,7 @@ unsafe extern "C" fn script_entry() {
 unsafe extern "C" fn on_unload() {
     cleanup(&mut lock_state());
     release_now();
-    world::release_clock();
+    world::release();
     vicehook::log("SCARLETT: Camera restored before plugin reload");
 }
 

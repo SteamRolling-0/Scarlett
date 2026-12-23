@@ -1,24 +1,50 @@
-//! Weather and clock controls for the menu's World page. These are game-wide,
-//! so they stay as chosen when freecam is turned off.
+//! Weather and clock controls for the menu's Weather and Time pages. These are
+//! game-wide, so they stay as chosen when freecam is turned off.
 
 use std::sync::{Mutex, MutexGuard};
 use vicehook::natives::{CLOCK, MISC};
 
-/// Weather types by (name shown, game name). Position 0 in the menu is the
-/// game's own weather, so these start at 1.
-const WEATHERS: [(&str, &str); 11] = [
-    ("Sunny", "sunny"),
-    ("Clear", "am_clear"),
-    ("High Pressure", "highpressure"),
-    ("Mixed", "am_mixed"),
-    ("Fog", "fog"),
-    ("Heavy Fog", "am_fog"),
-    ("Heavy Rain", "am_heavyrain"),
-    ("Thunderstorm", "am_thunder_storm"),
-    ("Lightning", "am_thunder_lightning_au"),
-    ("Tropical Storm", "am_tropical_storm"),
-    ("Hurricane", "hurricane"),
+/// (name shown, game name). Position 0 in the menu is the game's own weather,
+/// so these start at 1.
+const WEATHERS: [(&str, &str); 33] = [
+    ("Sunny", "AM_Sunny"),
+    ("Clear", "AM_Clear"),
+    ("Clear, cool", "AM_Clear_cool"),
+    ("High pressure", "AM_HighPressure"),
+    ("High pressure, cool", "AM_HighPressure_cool"),
+    ("Scattered clouds", "AM_Scattered_Clouds"),
+    ("Cloudy", "AM_Clouds"),
+    ("Bright overcast", "AM_Overcast_Bright"),
+    ("Light overcast", "AM_OVERCAST_LIGHT"),
+    ("Overcast", "AM_Overcast"),
+    ("Mixed", "AM_Mixed"),
+    ("Heavy cloud", "AM_Mixed_Heavy"),
+    ("Haze", "AM_Haze"),
+    ("Haze, cool", "AM_Haze_Cool"),
+    ("Thick haze", "AM_VeryHaze"),
+    ("Patchy mist", "AM_PatchyMist"),
+    ("Mist", "AM_Misty"),
+    ("Sea fog", "AM_Seafog"),
+    ("Fog", "AM_Fog"),
+    ("Dense fog", "AM_VeryFoggy"),
+    ("Drizzle", "AM_Drizzle"),
+    ("Showers", "AM_Shower"),
+    ("Heavy showers A", "AM_HeavyShowerA"),
+    ("Heavy showers B", "AM_HeavyShowerB"),
+    ("Rain", "AM_Rain"),
+    ("Heavy rain", "AM_HeavyRain"),
+    ("Convective", "AM_Convection"),
+    ("Thunder", "AM_Thunder"),
+    ("Lightning", "AM_Thunder_Lightning"),
+    ("Thunderstorm", "AM_Thunder_Storm"),
+    ("Tropical storm", "AM_Tropical_Storm"),
+    ("Hurricane", "AM_Hurricane"),
+    ("Sandstorm", "SandStorm"),
 ];
+/// Rain is chosen in tenths, wind in whole metres per second. Position 0 of
+/// each is the game's own.
+const RAIN_POSITIONS: usize = 11;
+const WIND_POSITIONS: usize = 13;
 const TIME_STEP_MINUTES: i32 = 30;
 const DAY_MINUTES: i32 = 24 * 60;
 
@@ -27,47 +53,81 @@ struct World {
     weather: usize,
     /// The weather before it was first changed, to go back to.
     original_weather: u32,
+    rain: usize,
+    wind: usize,
     clock_frozen: bool,
 }
 
-static WORLD: Mutex<World> = Mutex::new(World { weather: 0, original_weather: 0, clock_frozen: false });
+static WORLD: Mutex<World> =
+    Mutex::new(World { weather: 0, original_weather: 0, rain: 0, wind: 0, clock_frozen: false });
 
 fn world() -> MutexGuard<'static, World> {
     WORLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// What the menu shows: a value and a slider position for each row.
-pub fn rows() -> [(&'static str, String, f32); 3] {
+type Shown = (&'static str, String, f32);
+
+pub fn weather_rows() -> [Shown; 3] {
     let state = *world();
-    let minutes = now_minutes();
-    let weather = state.weather.checked_sub(1).map_or("Game Default", |index| WEATHERS[index].0);
+    let weather = state.weather.checked_sub(1).map_or("Game default", |index| WEATHERS[index].0);
+    let rain = state.rain.checked_sub(1).map_or("Game default".to_owned(), |tenths| format!("{}%", tenths * 10));
+    let wind = state.wind.checked_sub(1).map_or("Game default".to_owned(), |speed| format!("{speed} m/s"));
     [
-        ("Weather", weather.to_owned(), state.weather as f32 / WEATHERS.len() as f32),
-        ("Time of day", format_time(minutes), minutes as f32 / (DAY_MINUTES - 1) as f32),
-        (
-            "Freeze time",
-            if state.clock_frozen { "On" } else { "Off" }.to_owned(),
-            if state.clock_frozen { 1.0 } else { 0.0 },
-        ),
+        ("Conditions", weather.to_owned(), state.weather as f32 / WEATHERS.len() as f32),
+        ("Rain intensity", rain, state.rain as f32 / RAIN_POSITIONS as f32),
+        ("Wind speed", wind, state.wind as f32 / WIND_POSITIONS as f32),
     ]
 }
 
-/// One arrow step on a row of the World page. `direction` is 1 or -1.
-pub fn adjust(row: usize, direction: i32) {
+pub fn time_rows() -> [Shown; 3] {
+    let frozen = world().clock_frozen;
+    let minutes = now_minutes();
+    [
+        ("Time of day", format_time(minutes), minutes as f32 / (DAY_MINUTES - 1) as f32),
+        ("Minute", format!("{:02}", minutes % 60), (minutes % 60) as f32 / 59.0),
+        ("Freeze time", if frozen { "On" } else { "Off" }.to_owned(), if frozen { 1.0 } else { 0.0 }),
+    ]
+}
+
+/// One arrow step on the Weather page. `direction` is 1 or -1.
+pub fn adjust_weather(row: usize, direction: i32) {
     match row {
         0 => change_weather(direction),
         1 => {
-            let minutes = step_time(now_minutes(), direction);
-            CLOCK::SET_CLOCK_TIME(minutes / 60, minutes % 60, 0, false);
+            let mut state = world();
+            state.rain = step_position(state.rain, direction, RAIN_POSITIONS);
+            // -1 gives rain back to the weather.
+            MISC::SET_RAIN(state.rain.checked_sub(1).map_or(-1.0, |tenths| tenths as f32 / 10.0));
         }
+        _ => {
+            let mut state = world();
+            state.wind = step_position(state.wind, direction, WIND_POSITIONS);
+            MISC::SET_WIND_SPEED(state.wind.checked_sub(1).map_or(-1.0, |speed| speed as f32));
+        }
+    }
+}
+
+/// One arrow step on the Time page.
+pub fn adjust_time(row: usize, direction: i32) {
+    let set = |minutes: i32| CLOCK::SET_CLOCK_TIME(minutes / 60, minutes % 60, 0, false);
+    match row {
+        0 => set(step_time(now_minutes(), direction)),
+        1 => set((now_minutes() + direction).rem_euclid(DAY_MINUTES)),
         _ => set_clock_frozen(direction > 0),
     }
 }
 
-/// Lets the clock run again, for when the plugin is about to stop.
-pub fn release_clock() {
-    if world().clock_frozen {
+/// Lets go of the clock, rain and wind, for when the plugin is about to stop.
+pub fn release() {
+    let state = *world();
+    if state.clock_frozen {
         set_clock_frozen(false);
+    }
+    if state.rain != 0 {
+        MISC::SET_RAIN(-1.0);
+    }
+    if state.wind != 0 {
+        MISC::SET_WIND_SPEED(-1.0);
     }
 }
 
@@ -78,7 +138,7 @@ fn set_clock_frozen(frozen: bool) {
 
 fn change_weather(direction: i32) {
     let mut state = world();
-    let next = step_weather(state.weather, direction);
+    let next = step_position(state.weather, direction, WEATHERS.len());
     if next == state.weather {
         return;
     }
@@ -100,8 +160,8 @@ fn change_weather(direction: i32) {
     }
 }
 
-fn step_weather(current: usize, direction: i32) -> usize {
-    current.saturating_add_signed(direction as isize).min(WEATHERS.len())
+fn step_position(current: usize, direction: i32, last: usize) -> usize {
+    current.saturating_add_signed(direction as isize).min(last)
 }
 
 fn now_minutes() -> i32 {
@@ -137,9 +197,9 @@ mod tests {
     }
 
     #[test]
-    fn weather_choice_stops_at_both_ends() {
-        assert_eq!(step_weather(0, -1), 0);
-        assert_eq!(step_weather(0, 1), 1);
-        assert_eq!(step_weather(WEATHERS.len(), 1), WEATHERS.len());
+    fn choices_stop_at_both_ends() {
+        assert_eq!(step_position(0, -1, WEATHERS.len()), 0);
+        assert_eq!(step_position(0, 1, WEATHERS.len()), 1);
+        assert_eq!(step_position(WEATHERS.len(), 1, WEATHERS.len()), WEATHERS.len());
     }
 }
