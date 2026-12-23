@@ -4,6 +4,7 @@
 mod blips;
 mod menu_ui;
 mod persist;
+mod playback;
 mod raw_mouse;
 mod tools;
 mod world;
@@ -26,6 +27,7 @@ const VK_A: u32 = 0x41;
 const VK_C: u32 = 0x43;
 const VK_D: u32 = 0x44;
 const VK_E: u32 = 0x45;
+const VK_P: u32 = 0x50;
 const VK_Q: u32 = 0x51;
 const VK_R: u32 = 0x52;
 const VK_S: u32 = 0x53;
@@ -48,10 +50,10 @@ const MENU_INPUT_KEYS: [u32; 28] = [
     VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, VK_TAB,
     VK_OEM_MINUS, VK_SUBTRACT,
 ];
-const CAMERA_CONTROL_KEYS: [u32; 19] = [
+const CAMERA_CONTROL_KEYS: [u32; 20] = [
     VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
     VK_A, VK_C, VK_D, VK_E, VK_Q, VK_R, VK_S, VK_W, VK_Z,
-    VK_NUMPAD_DECIMAL, VK_DELETE, VK_RETURN,
+    VK_NUMPAD_DECIMAL, VK_DELETE, VK_RETURN, VK_P,
 ];
 const ROT_ORDER_YXZ: i32 = 2;
 // Typed values may go past the sliders, but only this far.
@@ -78,7 +80,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 30";
+const BUILD: &str = "build 31";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -123,7 +125,16 @@ const MAX_FOV_DEGREES: f32 = 115.0;
 // Menu pages, in the order of `menu_ui::PAGES`.
 const PAGE_CAMERA: usize = 0;
 const PAGE_TOOLS: usize = 1;
-const PAGE_WEATHER: usize = 2;
+const PAGE_PATH: usize = 2;
+const PAGE_WEATHER: usize = 3;
+// Settings on the Path page.
+const ROW_ADD_POINT: usize = 0;
+const ROW_REMOVE_POINT: usize = 1;
+const ROW_CLEAR_PATH: usize = 2;
+const ROW_DURATION: usize = 3;
+const ROW_DELAY: usize = 4;
+const ROW_SMOOTH: usize = 5;
+const ROW_PLAY: usize = 6;
 // Settings on the Camera page.
 const ROW_FOV: usize = 3;
 const ROW_ROLL: usize = 4;
@@ -166,6 +177,8 @@ struct CameraState {
     default_fov_degrees: f32,
     spot: usize,
     player_hidden: bool,
+    /// Seconds since Play, while the camera path is running.
+    playing: Option<f32>,
 }
 
 /// Menu settings and camera spots; read from disk the first time they're needed.
@@ -179,13 +192,22 @@ fn saved() -> persist::Saved {
             move_speed: DEFAULT_MOVE_SPEED,
             boost_multiplier: DEFAULT_BOOST_MULTIPLIER,
             spots: [None; persist::SPOTS],
+            path: [None; persist::PATH_POINTS],
+            path_duration: 10.0,
+            path_delay: 3.0,
+            path_smooth: true,
         };
         persist::load(defaults, [TYPED_LOOK_LIMITS, TYPED_SPEED_LIMITS, TYPED_BOOST_LIMITS])
     })
 }
 
-fn save(value: persist::Saved) {
+/// Updates the settings in memory only.
+fn keep(value: persist::Saved) {
     *SAVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
+}
+
+fn save(value: persist::Saved) {
+    keep(value);
     if let Err(error) = persist::store(&value) {
         vicehook::log(&format!("SCARLETT: Could not save settings: {error}"));
     }
@@ -466,9 +488,12 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         default_fov_degrees: fov_degrees,
         spot: 0,
         player_hidden: false,
+        playing: None,
     });
 
     raw_mouse::set_capture_active(true);
+    // A P pressed before freecam was on must not start the path now.
+    let _ = vicehook::key_pressed(VK_P);
     set_player_control_enabled(false);
 
     // Block input on the same tick as activation; do not leave a one-frame
@@ -613,11 +638,7 @@ fn use_tool(camera: &mut CameraState, direction: i32, fresh_right: bool) {
         _ if !fresh_right => {}
         ROW_SAVE_SPOT => {
             let mut value = saved();
-            value.spots[camera.spot] = Some(persist::Spot {
-                position: camera.pose.position,
-                orientation: camera.target_orientation,
-                fov_degrees: camera.target_fov_degrees,
-            });
+            value.spots[camera.spot] = Some(current_view(camera));
             save(value);
         }
         ROW_GO_TO_SPOT => match saved().spots[camera.spot] {
@@ -629,6 +650,95 @@ fn use_tool(camera: &mut CameraState, direction: i32, fresh_right: bool) {
                 vicehook::notify(&format!("SCARLETT: {reason}"));
             }
         }
+    }
+}
+
+fn current_view(camera: &CameraState) -> persist::Spot {
+    persist::Spot {
+        position: camera.pose.position,
+        orientation: camera.target_orientation,
+        fov_degrees: camera.target_fov_degrees,
+    }
+}
+
+/// Starts the camera path, closing the menu so it isn't in the shot.
+fn start_playback(camera: &mut CameraState) {
+    let Some((first, _)) = playback::view_at(&saved(), 0.0) else {
+        vicehook::notify("SCARLETT: Add at least two path points first");
+        return;
+    };
+    go_to_spot(camera, first);
+    camera.menu_open = false;
+    camera.editing_value = false;
+    camera.playing = Some(0.0);
+    // Keep any changed timings even if the game closes mid-shot.
+    save(saved());
+}
+
+fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
+    let elapsed = elapsed + delta_seconds;
+    let Some((view, finished)) = playback::view_at(&saved(), elapsed) else {
+        camera.playing = None;
+        return;
+    };
+    // Set directly, without the smoothing of manual flight. The curve can bulge
+    // slightly past a point, so pitch is still limited.
+    let max_pitch = MAX_PITCH_DEGREES.to_radians();
+    let mut orientation = view.orientation;
+    orientation.pitch = orientation.pitch.clamp(-max_pitch, max_pitch);
+    camera.pose.position = view.position;
+    camera.pose.orientation = orientation;
+    camera.target_orientation = orientation;
+    camera.fov_degrees = view.fov_degrees.clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
+    camera.target_fov_degrees = camera.fov_degrees;
+    camera.pose.vertical_fov_radians = camera.fov_degrees.to_radians();
+    camera.playing = (!finished).then_some(elapsed);
+}
+
+/// Left or Right on the Path page. Actions run on a fresh press of Right only.
+fn use_path(camera: &mut CameraState, direction: i32, fresh_right: bool) {
+    let mut value = saved();
+    let count = playback::point_count(&value);
+    let step = direction as f32;
+    match camera.selected_setting {
+        ROW_DURATION => {
+            let (minimum, maximum) = persist::DURATION_LIMITS;
+            value.path_duration = (value.path_duration + step).clamp(minimum, maximum);
+        }
+        ROW_DELAY => {
+            let (minimum, maximum) = persist::DELAY_LIMITS;
+            value.path_delay = (value.path_delay + step).clamp(minimum, maximum);
+        }
+        ROW_SMOOTH => value.path_smooth = direction > 0,
+        _ if !fresh_right => return,
+        ROW_ADD_POINT => match value.path.get_mut(count) {
+            Some(slot) => *slot = Some(current_view(camera)),
+            None => vicehook::notify("SCARLETT: The path is full"),
+        },
+        ROW_REMOVE_POINT => {
+            if let Some(last) = count.checked_sub(1) {
+                value.path[last] = None;
+            }
+        }
+        ROW_CLEAR_PATH => value.path = [None; persist::PATH_POINTS],
+        ROW_PLAY => {
+            start_playback(camera);
+            return;
+        }
+        _ => {
+            match playback::export(&value) {
+                Ok(file) => vicehook::notify(&format!("SCARLETT: Exported to {}", file.display())),
+                Err(reason) => vicehook::notify(&format!("SCARLETT: {reason}")),
+            }
+            return;
+        }
+    }
+    // Sliders repeat while held, so these are written to disk when the menu closes.
+    let repeating = matches!(camera.selected_setting, ROW_DURATION | ROW_DELAY);
+    if repeating {
+        keep(value);
+    } else {
+        save(value);
     }
 }
 
@@ -702,7 +812,7 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
 }
 
 /// How many settings each menu page has, in the order of `menu_ui::PAGES`.
-const PAGE_ROWS: [usize; menu_ui::PAGES.len()] = [5, 5, world::WEATHER_ROWS, world::TIME_ROWS];
+const PAGE_ROWS: [usize; menu_ui::PAGES.len()] = [5, 5, 8, world::WEATHER_ROWS, world::TIME_ROWS];
 
 fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if camera.editing_value {
@@ -804,6 +914,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         match camera.menu_page {
             PAGE_CAMERA => adjust_selected_setting(camera, direction),
             PAGE_TOOLS => use_tool(camera, direction as i32, fresh_right),
+            PAGE_PATH => use_path(camera, direction as i32, fresh_right),
             PAGE_WEATHER => world::adjust_weather(camera.selected_setting, direction as i32),
             _ => world::adjust_time(camera.selected_setting, direction as i32),
         }
@@ -889,10 +1000,37 @@ fn draw_settings_menu(camera: &CameraState) {
             action("Teleport Here", "Press →"),
         ]
     };
+    let path_rows = || {
+        let value = saved();
+        let count = playback::point_count(&value);
+        let slider = |label, text: String, ratio| menu_ui::Row { label, value: text, ratio, custom: false, slider: true };
+        let action = |label, text: String| menu_ui::Row { label, value: text, ratio: 0.0, custom: false, slider: false };
+        let press = || "Press →".to_owned();
+        let ready = if count < 2 { "Needs 2 Points".to_owned() } else { press() };
+        [
+            action("Add Point", format!("{count} / {} →", persist::PATH_POINTS)),
+            action("Remove Last Point", press()),
+            action("Clear Path", press()),
+            slider(
+                "Duration",
+                format!("{:.0} s", value.path_duration),
+                slider_ratio(value.path_duration, persist::DURATION_LIMITS.0, 60.0),
+            ),
+            slider(
+                "Start Delay",
+                format!("{:.0} s", value.path_delay),
+                slider_ratio(value.path_delay, persist::DELAY_LIMITS.0, persist::DELAY_LIMITS.1),
+            ),
+            action("Smooth Start & Stop", if value.path_smooth { "On" } else { "Off" }.to_owned()),
+            action("Play Path (P)", ready.clone()),
+            action("Export to CSV", ready),
+        ]
+    };
     let shown = |(label, value, ratio)| menu_ui::Row { label, value, ratio, custom: false, slider: true };
     let rows = match camera.menu_page {
         PAGE_CAMERA => camera_rows().into(),
         PAGE_TOOLS => tool_rows().into(),
+        PAGE_PATH => path_rows().into(),
         PAGE_WEATHER => world::weather_rows().map(shown).into(),
         _ => world::time_rows().map(shown).into(),
     };
@@ -907,79 +1045,8 @@ fn draw_settings_menu(camera: &CameraState) {
     menu_ui::draw(&menu, raw_mouse::window_aspect(), camera.menu_fade);
 }
 
-fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
-    if state.is_none() {
-        if numpad_delete_pressed() {
-            enable_freecam(state);
-        }
-        return;
-    }
-
-    let mut toggle_off = numpad_delete_pressed();
-
-    let Some(snapshot) = *state else {
-        return;
-    };
-    if !CAM::DOES_CAM_EXIST(snapshot.handle)
-        || !snapshot.player.valid()
-        || !ENTITY::DOES_ENTITY_EXIST(snapshot.player)
-    {
-        cleanup(state);
-        vicehook::notify("SCARLETT: Camera or player was lost; restored");
-        return;
-    }
-
-    block_game_controls(snapshot.menu_open);
-
-    // While typing, the keypad's "." is a decimal point, not the freecam toggle.
-    if toggle_off && snapshot.editing_value {
-        if let Some(camera) = state.as_mut() {
-            append_edit_char(camera, b'.');
-        }
-        toggle_off = false;
-    }
-
-    if toggle_off {
-        cleanup(state);
-        vicehook::notify("SCARLETT: Freecam disabled");
-        return;
-    }
-
-    let enter = raw_mouse::take_numpad_enter_pressed();
-
-    raw_mouse::update_context();
-
-    let Some(camera) = state.as_mut() else {
-        return;
-    };
-
-    // While typing, Enter belongs to the value editor.
-    camera.enter_guard = (camera.enter_guard - delta_seconds).max(0.0);
-    if enter && !camera.editing_value && camera.enter_guard <= 0.0 {
-        camera.menu_open = !camera.menu_open;
-        discard_menu_presses();
-        // Saved on closing too, in case the game exits while freecam is on.
-        if !camera.menu_open {
-            save_settings(camera);
-        }
-    }
-    camera.menu_fade = menu_ui::step_fade(camera.menu_fade, camera.menu_open, delta_seconds);
-    if camera.menu_open {
-        update_settings_menu(camera, delta_seconds);
-    }
-    // Drawn while open and while fading out. The camera stays under control.
-    if camera.menu_fade > 0.0 {
-        draw_settings_menu(camera);
-    }
-
-    blips::update(delta_seconds);
-    // The game can make the character visible again on its own.
-    if camera.player_hidden {
-        ENTITY::SET_ENTITY_VISIBLE(camera.player, false);
-    }
-
-    let (mouse_x, mouse_y) = raw_mouse::take();
-
+/// Manual flight: applies this tick's input to the camera.
+fn fly(camera: &mut CameraState, (mouse_x, mouse_y): (i32, i32), delta_seconds: f32) {
     // Input changes the targets; the rendered pose eases toward them below.
     // With the menu open the arrow keys belong to it.
     let arrows = !camera.menu_open;
@@ -1056,6 +1123,93 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         camera.fov_degrees, camera.target_fov_degrees, FOV_SMOOTHING, delta_seconds,
     );
     camera.pose.vertical_fov_radians = camera.fov_degrees.to_radians();
+}
+
+fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
+    if state.is_none() {
+        if numpad_delete_pressed() {
+            enable_freecam(state);
+        }
+        return;
+    }
+
+    let mut toggle_off = numpad_delete_pressed();
+
+    let Some(snapshot) = *state else {
+        return;
+    };
+    if !CAM::DOES_CAM_EXIST(snapshot.handle)
+        || !snapshot.player.valid()
+        || !ENTITY::DOES_ENTITY_EXIST(snapshot.player)
+    {
+        cleanup(state);
+        vicehook::notify("SCARLETT: Camera or player was lost; restored");
+        return;
+    }
+
+    block_game_controls(snapshot.menu_open);
+
+    // While typing, the keypad's "." is a decimal point, not the freecam toggle.
+    if toggle_off && snapshot.editing_value {
+        if let Some(camera) = state.as_mut() {
+            append_edit_char(camera, b'.');
+        }
+        toggle_off = false;
+    }
+
+    if toggle_off {
+        cleanup(state);
+        vicehook::notify("SCARLETT: Freecam disabled");
+        return;
+    }
+
+    let enter = raw_mouse::take_numpad_enter_pressed();
+
+    raw_mouse::update_context();
+
+    let Some(camera) = state.as_mut() else {
+        return;
+    };
+
+    // While typing, Enter belongs to the value editor.
+    camera.enter_guard = (camera.enter_guard - delta_seconds).max(0.0);
+    let play_key = vicehook::key_pressed(VK_P) && !camera.editing_value;
+    if camera.playing.is_some() {
+        // Either key stops the path where it is.
+        if enter || play_key {
+            camera.playing = None;
+        }
+    } else if play_key {
+        start_playback(camera);
+    } else if enter && !camera.editing_value && camera.enter_guard <= 0.0 {
+        camera.menu_open = !camera.menu_open;
+        discard_menu_presses();
+        // Saved on closing too, in case the game exits while freecam is on.
+        if !camera.menu_open {
+            save_settings(camera);
+        }
+    }
+    camera.menu_fade = menu_ui::step_fade(camera.menu_fade, camera.menu_open, delta_seconds);
+    if camera.menu_open {
+        update_settings_menu(camera, delta_seconds);
+    }
+    // Drawn while open and while fading out. The camera stays under control.
+    if camera.menu_fade > 0.0 {
+        draw_settings_menu(camera);
+    }
+
+    blips::update(delta_seconds);
+    // The game can make the character visible again on its own.
+    if camera.player_hidden {
+        ENTITY::SET_ENTITY_VISIBLE(camera.player, false);
+    }
+
+    // Taken every tick so movement made during playback isn't applied after it.
+    let mouse = raw_mouse::take();
+    match camera.playing {
+        Some(elapsed) => play(camera, elapsed, delta_seconds),
+        None => fly(camera, mouse, delta_seconds),
+    }
 
     let position = camera.pose.position;
     let velocity = if delta_seconds > 0.0 {

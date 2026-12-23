@@ -1,6 +1,8 @@
 //! Renderer-independent freecam movement math. Host-specific pose application
 //! belongs in a verified runtime adapter, not in this crate.
 
+pub mod path;
+
 use scarlett_core::{CameraPose, Vec3};
 
 /// Local-space movement input. Each component is expected in the range [-1, 1].

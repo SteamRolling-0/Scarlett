@@ -1,18 +1,16 @@
-//! Settings and camera spots, kept in `%APPDATA%\Scarlett\settings.txt` so they
+//! Settings, camera spots and the camera path, kept in `%APPDATA%\Scarlett\settings.txt` so they
 //! survive a game restart. One `name=value` per line.
 
+pub use scarlett_camera::path::Key as Spot;
 use scarlett_core::{EulerAngles, Vec3};
 use std::path::PathBuf;
 
 pub const SPOTS: usize = 5;
 
-/// A saved camera view. Angles are in radians.
-#[derive(Clone, Copy)]
-pub struct Spot {
-    pub position: Vec3,
-    pub orientation: EulerAngles,
-    pub fov_degrees: f32,
-}
+pub const PATH_POINTS: usize = 20;
+/// Seconds a path takes, and the wait before it starts.
+pub const DURATION_LIMITS: (f32, f32) = (2.0, 300.0);
+pub const DELAY_LIMITS: (f32, f32) = (0.0, 10.0);
 
 #[derive(Clone, Copy)]
 pub struct Saved {
@@ -20,6 +18,16 @@ pub struct Saved {
     pub move_speed: f32,
     pub boost_multiplier: f32,
     pub spots: [Option<Spot>; SPOTS],
+    /// Filled from the front; the first empty slot ends the path.
+    pub path: [Option<Spot>; PATH_POINTS],
+    pub path_duration: f32,
+    pub path_delay: f32,
+    pub path_smooth: bool,
+}
+
+fn line(name: &str, number: usize, spot: &Spot) -> String {
+    let (p, o) = (spot.position, spot.orientation);
+    format!("{name}{number}={} {} {} {} {} {} {}\n", p.x, p.y, p.z, o.yaw, o.pitch, o.roll, spot.fov_degrees)
 }
 
 pub fn encode(saved: &Saved) -> String {
@@ -27,15 +35,18 @@ pub fn encode(saved: &Saved) -> String {
         "look_sensitivity={}\nmove_speed={}\nboost_multiplier={}\n",
         saved.look_sensitivity, saved.move_speed, saved.boost_multiplier
     );
-    for (index, spot) in saved.spots.iter().enumerate() {
-        let Some(spot) = spot else {
-            continue;
-        };
-        let (p, o) = (spot.position, spot.orientation);
-        text += &format!(
-            "spot{}={} {} {} {} {} {} {}\n",
-            index + 1, p.x, p.y, p.z, o.yaw, o.pitch, o.roll, spot.fov_degrees
-        );
+    text += &format!(
+        "path_duration={}\npath_delay={}\npath_smooth={}\n",
+        saved.path_duration,
+        saved.path_delay,
+        i32::from(saved.path_smooth)
+    );
+    for (name, list) in [("spot", &saved.spots[..]), ("point", &saved.path[..])] {
+        for (index, spot) in list.iter().enumerate() {
+            if let Some(spot) = spot {
+                text += &line(name, index + 1, spot);
+            }
+        }
     }
     text
 }
@@ -56,12 +67,20 @@ pub fn decode(text: &str, defaults: Saved, limits: [(f32, f32); 3]) -> Saved {
             ("look_sensitivity", [number]) => saved.look_sensitivity = number.clamp(limits[0].0, limits[0].1),
             ("move_speed", [number]) => saved.move_speed = number.clamp(limits[1].0, limits[1].1),
             ("boost_multiplier", [number]) => saved.boost_multiplier = number.clamp(limits[2].0, limits[2].1),
+            ("path_duration", [number]) => saved.path_duration = number.clamp(DURATION_LIMITS.0, DURATION_LIMITS.1),
+            ("path_delay", [number]) => saved.path_delay = number.clamp(DELAY_LIMITS.0, DELAY_LIMITS.1),
+            ("path_smooth", [number]) => saved.path_smooth = *number != 0.0,
             (name, &[x, y, z, yaw, pitch, roll, fov_degrees]) => {
-                let slot = name
-                    .strip_prefix("spot")
-                    .and_then(|number| number.parse::<usize>().ok())
+                let (list, number) = match (name.strip_prefix("spot"), name.strip_prefix("point")) {
+                    (Some(number), _) => (&mut saved.spots[..], number),
+                    (_, Some(number)) => (&mut saved.path[..], number),
+                    _ => continue,
+                };
+                let slot = number
+                    .parse::<usize>()
+                    .ok()
                     .and_then(|number| number.checked_sub(1))
-                    .and_then(|index| saved.spots.get_mut(index));
+                    .and_then(|index| list.get_mut(index));
                 if let Some(slot) = slot {
                     *slot = Some(Spot {
                         position: Vec3 { x, y, z },
@@ -76,9 +95,14 @@ pub fn decode(text: &str, defaults: Saved, limits: [(f32, f32); 3]) -> Saved {
     saved
 }
 
-fn path() -> Option<PathBuf> {
+/// Where Scarlett keeps its files.
+pub fn folder() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(base).join("Scarlett").join("settings.txt"))
+    Some(PathBuf::from(base).join("Scarlett"))
+}
+
+fn path() -> Option<PathBuf> {
+    Some(folder()?.join("settings.txt"))
 }
 
 pub fn load(defaults: Saved, limits: [(f32, f32); 3]) -> Saved {
@@ -103,7 +127,16 @@ mod tests {
     use super::*;
 
     const LIMITS: [(f32, f32); 3] = [(0.05, 20.0), (0.1, 1000.0), (0.1, 50.0)];
-    const DEFAULTS: Saved = Saved { look_sensitivity: 1.0, move_speed: 14.0, boost_multiplier: 3.0, spots: [None; SPOTS] };
+    const DEFAULTS: Saved = Saved {
+        look_sensitivity: 1.0,
+        move_speed: 14.0,
+        boost_multiplier: 3.0,
+        spots: [None; SPOTS],
+        path: [None; PATH_POINTS],
+        path_duration: 10.0,
+        path_delay: 3.0,
+        path_smooth: true,
+    };
 
     #[test]
     fn settings_and_spots_round_trip() {
@@ -114,8 +147,13 @@ mod tests {
             orientation: EulerAngles { yaw: 1.5, pitch: -0.5, roll: 0.25 },
             fov_degrees: 70.0,
         });
+        saved.path[0] = saved.spots[4];
+        saved.path_duration = 25.0;
+        saved.path_smooth = false;
         let read = decode(&encode(&saved), DEFAULTS, LIMITS);
         assert_eq!(read.move_speed, 42.0);
+        assert!(read.path[0] == saved.path[0] && read.path[1].is_none());
+        assert_eq!((read.path_duration, read.path_smooth), (25.0, false));
         assert!(read.spots[0].is_none());
         let spot = read.spots[4].expect("spot 5 was saved");
         assert_eq!((spot.position.x, spot.orientation.pitch, spot.fov_degrees), (-1234.5, -0.5, 70.0));

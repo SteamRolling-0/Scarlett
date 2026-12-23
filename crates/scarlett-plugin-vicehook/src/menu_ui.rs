@@ -20,9 +20,9 @@ const ROW_HEIGHT: f32 = 0.098;
 const ROW_GAP: f32 = 0.012;
 const ACTION_HEIGHT: f32 = 0.056;
 const HINT_ROW: f32 = 0.036;
-pub const PAGES: [&str; 4] = ["Camera", "Tools", "Weather", "Time"];
+pub const PAGES: [&str; 5] = ["Camera", "Tools", "Path", "Weather", "Time"];
 /// Where each tab starts, chosen so the gaps between the names look even.
-const TAB_OFFSETS: [f32; PAGES.len()] = [0.0, 0.087, 0.155, 0.248];
+const TAB_OFFSETS: [f32; PAGES.len()] = [0.0, 0.078, 0.138, 0.192, 0.276];
 
 const TEXT: u32 = 0xF4F7F9FF;
 const MUTED: u32 = 0x8D99A8FF;
@@ -168,9 +168,9 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         let tab_x = left + TAB_OFFSETS[page];
         let active = page == menu.page;
         if active {
-            canvas.fill(tab_x, y + 0.085, 0.052, 0.003, ACCENT, 0.0015);
+            canvas.fill(tab_x, y + 0.085, 0.034, 0.003, ACCENT, 0.0015);
         }
-        canvas.text(name, tab_x, y + 0.062, 0.016, if active { TEXT } else { MUTED }, Align::Left, Weight::Semibold);
+        canvas.text(name, tab_x, y + 0.062, 0.015, if active { TEXT } else { MUTED }, Align::Left, Weight::Semibold);
     }
 
     let pill = 0.124;
