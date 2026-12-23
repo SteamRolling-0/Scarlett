@@ -9,14 +9,14 @@ use vicehook::natives::{CLOCK, MISC};
 const WEATHERS: [(&str, &str); 11] = [
     ("Sunny", "sunny"),
     ("Clear", "am_clear"),
-    ("High pressure", "highpressure"),
+    ("High Pressure", "highpressure"),
     ("Mixed", "am_mixed"),
     ("Fog", "fog"),
-    ("Heavy fog", "am_fog"),
-    ("Heavy rain", "am_heavyrain"),
+    ("Heavy Fog", "am_fog"),
+    ("Heavy Rain", "am_heavyrain"),
     ("Thunderstorm", "am_thunder_storm"),
     ("Lightning", "am_thunder_lightning_au"),
-    ("Tropical storm", "am_tropical_storm"),
+    ("Tropical Storm", "am_tropical_storm"),
     ("Hurricane", "hurricane"),
 ];
 const TIME_STEP_MINUTES: i32 = 30;
@@ -40,7 +40,7 @@ fn world() -> MutexGuard<'static, World> {
 pub fn rows() -> [(&'static str, String, f32); 3] {
     let state = *world();
     let minutes = now_minutes();
-    let weather = state.weather.checked_sub(1).map_or("Game default", |index| WEATHERS[index].0);
+    let weather = state.weather.checked_sub(1).map_or("Game Default", |index| WEATHERS[index].0);
     [
         ("Weather", weather.to_owned(), state.weather as f32 / WEATHERS.len() as f32),
         ("Time of day", format_time(minutes), minutes as f32 / (DAY_MINUTES - 1) as f32),
