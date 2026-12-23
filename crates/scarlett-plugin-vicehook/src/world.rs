@@ -1,8 +1,8 @@
-//! Weather and clock controls for the menu's Weather and Time pages. These are
+//! Controls for the menu's Weather, Time and Visuals pages. These are
 //! game-wide, so they stay as chosen when freecam is turned off.
 
 use std::sync::{Mutex, MutexGuard};
-use vicehook::natives::{CLOCK, MISC};
+use vicehook::natives::{CLOCK, GRAPHICS, MISC};
 
 /// (name shown, game name). Position 0 in the menu is the game's own weather,
 /// so these start at 1.
@@ -41,10 +41,31 @@ const WEATHERS: [(&str, &str); 33] = [
     ("Hurricane", "AM_Hurricane"),
     ("Sandstorm", "SandStorm"),
 ];
-/// Rain is chosen in tenths, wind in whole metres per second. Position 0 of
-/// each is the game's own.
-const RAIN_POSITIONS: usize = 11;
-const WIND_POSITIONS: usize = 13;
+/// The game's own visual filters ("time-cycle modifiers"), by name shown and
+/// game name. Position 0 in the menu is no filter, so these start at 1.
+const FILTERS: [(&str, &str); 16] = [
+    ("Black and white", "blackNwhite"),
+    ("Cinema", "cinema"),
+    ("Colour temp +", "PhotoMode_ColorTempMax"),
+    ("Colour temp -", "PhotoMode_ColorTempMin"),
+    ("Vivid", "PhotoMode_VibrancyMax"),
+    ("Muted", "PhotoMode_VibrancyMin"),
+    ("Bloom", "PhotoMode_BloomMax"),
+    ("Colour fringe", "PhotoMode_ChromaticAberration"),
+    ("Deep shadows", "PhotoMode_ShadowsDark"),
+    ("Mirrored", "PhotoMode_TransformMirrorX"),
+    ("Film look 1", "PhotoMode_FilterSpecial05"),
+    ("Film look 2", "PhotoMode_FilterSpecial06"),
+    ("Film look 3", "PhotoMode_FilterSpecial07"),
+    ("Film look 4", "PhotoMode_FilterSpecial08"),
+    ("Film look 5", "PhotoMode_FilterSpecial09"),
+    ("Film look 6", "PhotoMode_FilterSpecial10"),
+];
+/// Filter strength is chosen in tenths, from 10% to 100%.
+const FULL_STRENGTH: usize = 10;
+/// Exposure moves in quarter steps either side of the game's own.
+const EXPOSURE_STEPS: i32 = 8;
+const EXPOSURE_STEP: f32 = 0.25;
 const TIME_STEP_MINUTES: i32 = 30;
 const DAY_MINUTES: i32 = 24 * 60;
 
@@ -53,13 +74,23 @@ struct World {
     weather: usize,
     /// The weather before it was first changed, to go back to.
     original_weather: u32,
-    rain: usize,
-    wind: usize,
+    weather_frozen: bool,
     clock_frozen: bool,
+    filter: usize,
+    filter_strength: usize,
+    /// In steps of `EXPOSURE_STEP`; 0 is the game's own.
+    exposure: i32,
 }
 
-static WORLD: Mutex<World> =
-    Mutex::new(World { weather: 0, original_weather: 0, rain: 0, wind: 0, clock_frozen: false });
+static WORLD: Mutex<World> = Mutex::new(World {
+    weather: 0,
+    original_weather: 0,
+    weather_frozen: false,
+    clock_frozen: false,
+    filter: 0,
+    filter_strength: FULL_STRENGTH,
+    exposure: 0,
+});
 
 fn world() -> MutexGuard<'static, World> {
     WORLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -67,15 +98,35 @@ fn world() -> MutexGuard<'static, World> {
 
 type Shown = (&'static str, String, f32);
 
-pub fn weather_rows() -> [Shown; 3] {
+fn switch(label: &'static str, on: bool) -> Shown {
+    (label, if on { "On" } else { "Off" }.to_owned(), if on { 1.0 } else { 0.0 })
+}
+
+pub fn weather_rows() -> [Shown; 2] {
     let state = *world();
     let weather = state.weather.checked_sub(1).map_or("Game default", |index| WEATHERS[index].0);
-    let rain = state.rain.checked_sub(1).map_or("Game default".to_owned(), |tenths| format!("{}%", tenths * 10));
-    let wind = state.wind.checked_sub(1).map_or("Game default".to_owned(), |speed| format!("{speed} m/s"));
     [
         ("Conditions", weather.to_owned(), state.weather as f32 / WEATHERS.len() as f32),
-        ("Rain intensity", rain, state.rain as f32 / RAIN_POSITIONS as f32),
-        ("Wind speed", wind, state.wind as f32 / WIND_POSITIONS as f32),
+        switch("Freeze weather", state.weather_frozen),
+    ]
+}
+
+pub fn visual_rows() -> [Shown; 3] {
+    let state = *world();
+    let filter = state.filter.checked_sub(1).map_or("None", |index| FILTERS[index].0);
+    let exposure = if state.exposure == 0 {
+        "Game default".to_owned()
+    } else {
+        format!("{:+.2}", state.exposure as f32 * EXPOSURE_STEP)
+    };
+    [
+        ("Filter", filter.to_owned(), state.filter as f32 / FILTERS.len() as f32),
+        (
+            "Filter strength",
+            format!("{}%", state.filter_strength * 10),
+            state.filter_strength as f32 / FULL_STRENGTH as f32,
+        ),
+        ("Exposure", exposure, (state.exposure + EXPOSURE_STEPS) as f32 / (EXPOSURE_STEPS * 2) as f32),
     ]
 }
 
@@ -85,7 +136,7 @@ pub fn time_rows() -> [Shown; 3] {
     [
         ("Time of day", format_time(minutes), minutes as f32 / (DAY_MINUTES - 1) as f32),
         ("Minute", format!("{:02}", minutes % 60), (minutes % 60) as f32 / 59.0),
-        ("Freeze time", if frozen { "On" } else { "Off" }.to_owned(), if frozen { 1.0 } else { 0.0 }),
+        switch("Freeze time", frozen),
     ]
 }
 
@@ -93,17 +144,58 @@ pub fn time_rows() -> [Shown; 3] {
 pub fn adjust_weather(row: usize, direction: i32) {
     match row {
         0 => change_weather(direction),
+        _ => set_weather_frozen(direction > 0),
+    }
+}
+
+/// One arrow step on the Visuals page.
+pub fn adjust_visuals(row: usize, direction: i32) {
+    let mut state = world();
+    match row {
+        0 => {
+            let next = step_position(state.filter, direction, FILTERS.len());
+            if next != state.filter {
+                state.filter = next;
+                apply_filter(*state);
+            }
+        }
         1 => {
-            let mut state = world();
-            state.rain = step_position(state.rain, direction, RAIN_POSITIONS);
-            // -1 gives rain back to the weather.
-            MISC::SET_RAIN(state.rain.checked_sub(1).map_or(-1.0, |tenths| tenths as f32 / 10.0));
+            state.filter_strength = step_position(state.filter_strength, direction, FULL_STRENGTH).max(1);
+            if state.filter != 0 {
+                GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(strength(*state));
+            }
         }
         _ => {
-            let mut state = world();
-            state.wind = step_position(state.wind, direction, WIND_POSITIONS);
-            MISC::SET_WIND_SPEED(state.wind.checked_sub(1).map_or(-1.0, |speed| speed as f32));
+            state.exposure = (state.exposure + direction).clamp(-EXPOSURE_STEPS, EXPOSURE_STEPS);
+            apply_exposure(state.exposure);
         }
+    }
+}
+
+fn strength(state: World) -> f32 {
+    state.filter_strength as f32 / FULL_STRENGTH as f32
+}
+
+fn apply_filter(state: World) {
+    match state.filter.checked_sub(1) {
+        Some(index) => {
+            let name = crate::joaat(FILTERS[index].1);
+            GRAPHICS::SET_TRANSITION_TIMECYCLE_MODIFIER(name as i32, 0.0);
+            GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(strength(state));
+        }
+        None => {
+            GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
+            GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(1.0);
+        }
+    }
+}
+
+fn apply_exposure(steps: i32) {
+    let variable = crate::joaat("postfx_exposure");
+    if steps == 0 {
+        unsafe { vicehook::sys::timecycleVarClear(variable) };
+    } else if unsafe { vicehook::sys::timecycleVarSet(variable, steps as f32 * EXPOSURE_STEP) } == 0 {
+        vicehook::log("SCARLETT: Exposure is not available on this game build");
     }
 }
 
@@ -117,18 +209,27 @@ pub fn adjust_time(row: usize, direction: i32) {
     }
 }
 
-/// Lets go of the clock, rain and wind, for when the plugin is about to stop.
+/// Undoes everything that would otherwise be held, for when the plugin is
+/// about to stop.
 pub fn release() {
     let state = *world();
     if state.clock_frozen {
         set_clock_frozen(false);
     }
-    if state.rain != 0 {
-        MISC::SET_RAIN(-1.0);
+    if state.weather_frozen {
+        set_weather_frozen(false);
     }
-    if state.wind != 0 {
-        MISC::SET_WIND_SPEED(-1.0);
+    if state.filter != 0 {
+        apply_filter(World { filter: 0, ..state });
     }
+    if state.exposure != 0 {
+        apply_exposure(0);
+    }
+}
+
+fn set_weather_frozen(frozen: bool) {
+    MISC::_SET_WEATHER_TYPE_FROZEN(frozen);
+    world().weather_frozen = frozen;
 }
 
 fn set_clock_frozen(frozen: bool) {

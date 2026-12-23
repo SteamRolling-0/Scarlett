@@ -12,11 +12,13 @@ const MARGIN: f32 = 0.035;
 const SCALE: f32 = 0.82;
 const FADE_SECONDS: f32 = 0.18;
 const WIDTH: f32 = 0.430;
-const HEIGHT: f32 = 0.500;
+/// Where the first setting card starts, and the space below the key hints.
+const ROWS_TOP: f32 = 0.100;
+const FOOTER_SPACE: f32 = 0.062;
 const PADDING: f32 = 0.028;
 const ROW_HEIGHT: f32 = 0.098;
 const ROW_GAP: f32 = 0.012;
-pub const PAGES: [&str; 3] = ["Camera", "Weather", "Time"];
+pub const PAGES: [&str; 4] = ["Camera", "Weather", "Time", "Visuals"];
 
 const TEXT: u32 = 0xF4F7F9FF;
 const MUTED: u32 = 0x8D99A8FF;
@@ -72,7 +74,7 @@ pub struct Row {
 }
 
 pub struct Menu<'a> {
-    pub rows: [Row; 3],
+    pub rows: Vec<Row>,
     /// An index into `PAGES`.
     pub page: usize,
     pub selected: usize,
@@ -138,14 +140,17 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     let left = x + PADDING;
     let inner = WIDTH - PADDING * 2.0;
     let right = left + inner;
+    // The panel is as tall as its page needs.
+    let footer = y + ROWS_TOP + menu.rows.len() as f32 * (ROW_HEIGHT + ROW_GAP) + 0.008;
+    let height = footer + FOOTER_SPACE - y;
 
     // A soft shadow from a few faint, growing layers.
     for step in 1..=3 {
         let grow = step as f32 * 0.004;
-        canvas.fill(x - grow, y - grow + 0.006, WIDTH + grow * 2.0, HEIGHT + grow * 2.0, 0x00000018, 0.030 + grow);
+        canvas.fill(x - grow, y - grow + 0.006, WIDTH + grow * 2.0, height + grow * 2.0, 0x00000018, 0.030 + grow);
     }
-    canvas.push_box(x, y, WIDTH, HEIGHT, 0x1A202BF2, 0x0F131BF2, false, 0.030, 0.0);
-    canvas.outline(x, y, WIDTH, HEIGHT, 0xFFFFFF1A, 0.030);
+    canvas.push_box(x, y, WIDTH, height, 0x1A202BF2, 0x0F131BF2, false, 0.030, 0.0);
+    canvas.outline(x, y, WIDTH, height, 0xFFFFFF1A, 0.030);
 
     // Header.
     canvas.text("SCARLETT", left, y + 0.027, 0.026, TEXT, Align::Left, Weight::Semibold);
@@ -164,7 +169,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
 
     // One card per setting.
     for (index, row) in menu.rows.iter().enumerate() {
-        let top = y + 0.100 + index as f32 * (ROW_HEIGHT + ROW_GAP);
+        let top = y + ROWS_TOP + index as f32 * (ROW_HEIGHT + ROW_GAP);
         let selected = index == menu.selected;
         let card_x = left - 0.008;
         let card_w = inner + 0.016;
@@ -199,7 +204,6 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     }
 
     // Footer: key hints, or the value being typed.
-    let footer = y + 0.438;
     match menu.typing {
         Some(typed) => {
             canvas.fill(left, footer - 0.004, inner, 0.044, 0x00000050, 0.014);
@@ -293,7 +297,7 @@ mod tests {
     fn menu(typing: Option<&str>) -> Menu<'_> {
         let row = |label, value: &str, ratio| Row { label, value: value.into(), ratio, custom: false };
         Menu {
-            rows: [
+            rows: vec![
                 row("Look Sensitivity", "1.00x", 0.17),
                 row("Movement Speed", "14.0 u/s", 0.12),
                 row("Shift Boost", "3.00x", 0.22),
