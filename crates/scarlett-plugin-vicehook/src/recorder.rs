@@ -222,6 +222,8 @@ struct Mp4 {
     writer: Com,
     stream: u32,
     frame_bytes: u32,
+    /// Whether the sharper settings were accepted.
+    best: bool,
 }
 
 impl Mp4 {
@@ -266,7 +268,7 @@ impl Mp4 {
             let begin: unsafe extern "system" fn(*mut c_void) -> i32 = writer.method(5);
             check(begin(writer.0), "Starting the video")?;
         }
-        Ok(Self { writer, stream, frame_bytes: width * height * 4 })
+        Ok(Self { writer, stream, frame_bytes: width * height * 4, best })
     }
 
     fn write(&mut self, frame: &[u8], time: i64) -> Result<(), String> {
@@ -501,9 +503,10 @@ fn record(window: *mut c_void, stop: &AtomicBool) -> Result<Video, String> {
         let _ = std::fs::remove_file(&file);
         return Err("No frames were captured".to_owned());
     }
+    let encoder = if video.best { "high quality" } else { "basic" };
     video.finish()?;
     let details = format!(
-        "{}x{}, {frames} frames in {:.1} s",
+        "{}x{}, {frames} frames in {:.1} s, {encoder} encoder settings",
         grabber.width,
         grabber.height,
         started.elapsed().as_secs_f32()

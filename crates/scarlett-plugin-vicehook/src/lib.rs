@@ -81,7 +81,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 33";
+const BUILD: &str = "build 34";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -118,6 +118,8 @@ const MAX_FRAME_SECONDS: f32 = 0.1;
 // After freecam the player stays frozen until the ground has streamed back in.
 const MIN_RELEASE_SECONDS: f32 = 0.5;
 const MAX_RELEASE_SECONDS: f32 = 5.0;
+/// Radius around the camera asked for in high detail while recording.
+const HD_AREA_METRES: f32 = 500.0;
 const ROLL_SPEED_DEGREES: f32 = 24.0;
 const MAX_ROLL_RADIANS: f32 = 1.48;
 const MAX_PITCH_DEGREES: f32 = 89.0;
@@ -349,6 +351,7 @@ fn wrap_yaw(current: &mut f32, target: &mut f32) {
 
 fn cleanup(state: &mut Option<CameraState>) {
     recorder::stop();
+    STREAMING::CLEAR_HD_AREA();
     raw_mouse::stop();
     let Some(camera) = state.take() else {
         return;
@@ -1059,9 +1062,14 @@ fn draw_settings_menu(camera: &CameraState) {
 fn update_recording(camera: &mut CameraState) {
     let Some(elapsed) = camera.playing else {
         recorder::stop();
+        STREAMING::CLEAR_HD_AREA();
         return;
     };
     let value = saved();
+    // From the start delay on, so scenery has time to load before recording.
+    if value.path_record {
+        STREAMING::SET_HD_AREA(game_vector(camera.pose.position), HD_AREA_METRES);
+    }
     if !value.path_record || camera.recording_started || elapsed < value.path_delay || camera.menu_fade > 0.0 {
         return;
     }
