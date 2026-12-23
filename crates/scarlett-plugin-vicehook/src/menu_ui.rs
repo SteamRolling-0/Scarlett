@@ -18,7 +18,11 @@ const FOOTER_SPACE: f32 = 0.092;
 const PADDING: f32 = 0.022;
 const ROW_HEIGHT: f32 = 0.098;
 const ROW_GAP: f32 = 0.012;
-pub const PAGES: [&str; 3] = ["Camera", "Weather", "Time"];
+const ACTION_HEIGHT: f32 = 0.056;
+const HINT_ROW: f32 = 0.036;
+pub const PAGES: [&str; 4] = ["Camera", "Tools", "Weather", "Time"];
+/// Where each tab starts, chosen so the gaps between the names look even.
+const TAB_OFFSETS: [f32; PAGES.len()] = [0.0, 0.087, 0.155, 0.248];
 
 const TEXT: u32 = 0xF4F7F9FF;
 const MUTED: u32 = 0x8D99A8FF;
@@ -71,6 +75,8 @@ pub struct Row {
     pub ratio: f32,
     /// A typed value outside the slider's range.
     pub custom: bool,
+    /// Actions have no slider and take a shorter card.
+    pub slider: bool,
 }
 
 pub struct Menu<'a> {
@@ -141,8 +147,12 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     let inner = WIDTH - PADDING * 2.0;
     let right = left + inner;
     // The panel is as tall as its page needs.
-    let footer = y + ROWS_TOP + menu.rows.len() as f32 * (ROW_HEIGHT + ROW_GAP) + 0.008;
-    let height = footer + FOOTER_SPACE - y;
+    let card_height = |row: &Row| if row.slider { ROW_HEIGHT } else { ACTION_HEIGHT };
+    let cards: f32 = menu.rows.iter().map(|row| card_height(row) + ROW_GAP).sum();
+    let footer = y + ROWS_TOP + cards + 0.008;
+    // The Camera page has a third line of hints.
+    let extra = if menu.page == 0 && menu.typing.is_none() { HINT_ROW } else { 0.0 };
+    let height = footer + FOOTER_SPACE + extra - y;
 
     // A soft shadow from a few faint, growing layers.
     for step in 1..=3 {
@@ -155,7 +165,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     // Header.
     canvas.text("SCARLETT", left, y + 0.027, 0.026, TEXT, Align::Left, Weight::Semibold);
     for (page, name) in PAGES.into_iter().enumerate() {
-        let tab_x = left + page as f32 * 0.090;
+        let tab_x = left + TAB_OFFSETS[page];
         let active = page == menu.page;
         if active {
             canvas.fill(tab_x, y + 0.085, 0.052, 0.003, ACCENT, 0.0015);
@@ -168,14 +178,17 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     canvas.text("Num Enter: Close", right - pill / 2.0, y + 0.0315, 0.013, 0xFF7A6EFF, Align::Centre, Weight::Semibold);
 
     // One card per setting.
+    let mut next_top = y + ROWS_TOP;
     for (index, row) in menu.rows.iter().enumerate() {
-        let top = y + ROWS_TOP + index as f32 * (ROW_HEIGHT + ROW_GAP);
+        let top = next_top;
+        let card = card_height(row);
+        next_top += card + ROW_GAP;
         let selected = index == menu.selected;
         let card_x = left - 0.008;
         let card_w = inner + 0.016;
-        canvas.fill(card_x, top, card_w, ROW_HEIGHT, if selected { 0xFFFFFF12 } else { 0xFFFFFF07 }, 0.020);
+        canvas.fill(card_x, top, card_w, card, if selected { 0xFFFFFF12 } else { 0xFFFFFF07 }, 0.020);
         if selected {
-            canvas.outline(card_x, top, card_w, ROW_HEIGHT, 0xFF2B1C99, 0.020);
+            canvas.outline(card_x, top, card_w, card, 0xFF2B1C99, 0.020);
         }
 
         let text_left = left + 0.010;
@@ -185,6 +198,9 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         canvas.text(row.label, text_left, top + 0.019, 0.0175, if selected { TEXT } else { MUTED }, Align::Left, Weight::Regular);
         canvas.text(&row.value, text_right, top + 0.016, 0.020, value_colour, Align::Right, Weight::Semibold);
 
+        if !row.slider {
+            continue;
+        }
         let ratio = row.ratio.clamp(0.0, 1.0);
         let track_y = top + 0.068;
         canvas.fill(text_left, track_y, track, 0.006, 0xFFFFFF18, 0.003);
@@ -221,6 +237,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
             canvas.hint(left, lower, 0.040, "Tab", "Page");
             if menu.page == 0 {
                 canvas.hint(second, lower, 0.040, "T", "Type");
+                canvas.hint(left, lower + HINT_ROW, 0.052, "Bksp", "Reset");
             }
         }
     }
@@ -299,7 +316,7 @@ mod tests {
     use super::*;
 
     fn menu(typing: Option<&str>) -> Menu<'_> {
-        let row = |label, value: &str, ratio| Row { label, value: value.into(), ratio, custom: false };
+        let row = |label, value: &str, ratio| Row { label, value: value.into(), ratio, custom: false, slider: true };
         Menu {
             rows: vec![
                 row("Look Sensitivity", "1.00x", 0.17),

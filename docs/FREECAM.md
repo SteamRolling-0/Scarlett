@@ -12,10 +12,11 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 |---|---|
 | Num Delete | Enable or disable freecam |
 | Num Enter | Open or close the SCARLETT camera settings menu (while freecam is active) |
-| Menu: Tab | Switch between the Camera, Weather and Time pages |
+| Menu: Tab | Switch between the Camera, Tools, Weather and Time pages |
 | Menu: Up / Down | Move to the setting above or below |
 | Menu: Left / Right | Adjust the selected slider; hold to keep going |
-| Menu: T, number keys, Enter, Escape | Type an exact value, apply it or cancel |
+| Menu: T, number keys, Enter, Escape | Type an exact value, apply it or cancel (roll also accepts a minus sign) |
+| Menu: Backspace | Reset the selected Camera setting |
 | Mouse movement / right stick | Look / rotate the detached camera |
 | R | Remove roll (tilt); keeps the view direction |
 | W / S | Forward / backward along the camera's viewing direction, including pitch |
@@ -81,5 +82,7 @@ If the screen remains black, the camera is not restored, gameplay input leaks th
 - The camera moves once per script tick, which can be slower than the frame rate and show as judder.
 - HUD and minimap visibility use the verified global HUD-enable and minimap-override natives and are restored on exit.
 - Player control is disabled every frame, backed by hashed control-action suppression and a separate firing guard. The final guarantee still requires live in-game validation on the exact VODKA/ViceHook combination.
-- The in-game settings menu exposes live sensitivity, movement-speed and Shift-boost sliders, plus numeric entry for custom values. Settings are kept when freecam is toggled and reset to defaults when the plugin is reloaded. The Weather page sets and can freeze the conditions; the Time page sets the time of day and can freeze the clock. These stay as chosen after freecam is turned off, and "Game default" hands each back to the game. Frozen weather and time are released when the plugin reloads. Map marker icons are hidden while freecam is on. The desktop studio, screenshot management, bookmarks and camera paths are not implemented.
+- The in-game settings menu exposes live sensitivity, movement-speed and Shift-boost sliders, plus numeric entry for custom values. Sensitivity, speed, boost and the five camera spots are saved to `%APPDATA%\Scarlett\settings.txt`, so they survive a game restart. Field of view and roll start from the gameplay camera each time.
+
+The Tools page saves and returns to five camera spots, hides the character until freecam is turned off, and teleports the character to the ground below the camera (refused if no ground is found or there is water there). On that page, actions run with Right. Spot, teleport and hide behaviour still need confirmation in game. The Weather page sets and can freeze the conditions; the Time page sets the time of day and can freeze the clock. These stay as chosen after freecam is turned off, and "Game default" hands each back to the game. Frozen weather and time are released when the plugin reloads. Map marker icons are hidden while freecam is on. The desktop studio, screenshot management, bookmarks and camera paths are not implemented.
 - In-game behavior, native semantics and cleanup still require real-session validation.

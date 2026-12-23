@@ -3,7 +3,9 @@
 
 mod blips;
 mod menu_ui;
+mod persist;
 mod raw_mouse;
+mod tools;
 mod world;
 
 use scarlett_camera::{smooth_toward, translate_local, MoveInput};
@@ -34,14 +36,17 @@ const VK_TAB: u32 = 0x09;
 const VK_BACK: u32 = 0x08;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_OEM_PERIOD: u32 = 0xBE;
+const VK_OEM_MINUS: u32 = 0xBD;
+const VK_SUBTRACT: u32 = 0x6D;
 const VK_NUMPAD_DECIMAL: u32 = 0x6E;
 const VK_RETURN: u32 = 0x0D;
 const VK_DELETE: u32 = 0x2E;
 const NUMPAD_DELETE_SCAN_CODE: u8 = 0x53;
-const MENU_INPUT_KEYS: [u32; 26] = [
+const MENU_INPUT_KEYS: [u32; 28] = [
     0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
     0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
     VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, VK_TAB,
+    VK_OEM_MINUS, VK_SUBTRACT,
 ];
 const CAMERA_CONTROL_KEYS: [u32; 19] = [
     VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
@@ -73,7 +78,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 29";
+const BUILD: &str = "build 30";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -111,6 +116,22 @@ const MAX_FRAME_SECONDS: f32 = 0.1;
 const MIN_RELEASE_SECONDS: f32 = 0.5;
 const MAX_RELEASE_SECONDS: f32 = 5.0;
 const ROLL_SPEED_DEGREES: f32 = 24.0;
+const MAX_ROLL_RADIANS: f32 = 1.48;
+const MAX_PITCH_DEGREES: f32 = 89.0;
+const MIN_FOV_DEGREES: f32 = 15.0;
+const MAX_FOV_DEGREES: f32 = 115.0;
+// Menu pages, in the order of `menu_ui::PAGES`.
+const PAGE_CAMERA: usize = 0;
+const PAGE_TOOLS: usize = 1;
+const PAGE_WEATHER: usize = 2;
+// Settings on the Camera page.
+const ROW_FOV: usize = 3;
+const ROW_ROLL: usize = 4;
+// Settings on the Tools page.
+const ROW_SPOT: usize = 0;
+const ROW_SAVE_SPOT: usize = 1;
+const ROW_GO_TO_SPOT: usize = 2;
+const ROW_HIDE: usize = 3;
 const FOV_SPEED_DEGREES: f32 = 35.0;
 
 
@@ -141,24 +162,41 @@ struct CameraState {
     repeat_left: f32,
     repeat_right: f32,
     enter_guard: f32,
+    /// The gameplay camera's field of view, which Reset goes back to.
+    default_fov_degrees: f32,
+    spot: usize,
+    player_hidden: bool,
 }
 
-/// Menu settings, kept while freecam is off.
-#[derive(Clone, Copy)]
-struct Settings {
-    look_sensitivity: f32,
-    move_speed: f32,
-    boost_multiplier: f32,
+/// Menu settings and camera spots; read from disk the first time they're needed.
+static SAVED: Mutex<Option<persist::Saved>> = Mutex::new(None);
+
+fn saved() -> persist::Saved {
+    let mut cache = SAVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cache.get_or_insert_with(|| {
+        let defaults = persist::Saved {
+            look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
+            move_speed: DEFAULT_MOVE_SPEED,
+            boost_multiplier: DEFAULT_BOOST_MULTIPLIER,
+            spots: [None; persist::SPOTS],
+        };
+        persist::load(defaults, [TYPED_LOOK_LIMITS, TYPED_SPEED_LIMITS, TYPED_BOOST_LIMITS])
+    })
 }
 
-static SAVED_SETTINGS: Mutex<Settings> = Mutex::new(Settings {
-    look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
-    move_speed: DEFAULT_MOVE_SPEED,
-    boost_multiplier: DEFAULT_BOOST_MULTIPLIER,
-});
+fn save(value: persist::Saved) {
+    *SAVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
+    if let Err(error) = persist::store(&value) {
+        vicehook::log(&format!("SCARLETT: Could not save settings: {error}"));
+    }
+}
 
-fn saved_settings() -> std::sync::MutexGuard<'static, Settings> {
-    SAVED_SETTINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn save_settings(camera: &CameraState) {
+    let mut value = saved();
+    value.look_sensitivity = camera.look_sensitivity;
+    value.move_speed = camera.move_speed;
+    value.boost_multiplier = camera.boost_multiplier;
+    save(value);
 }
 
 static CAMERA_STATE: Mutex<Option<CameraState>> = Mutex::new(None);
@@ -288,11 +326,7 @@ fn cleanup(state: &mut Option<CameraState>) {
         return;
     };
 
-    *saved_settings() = Settings {
-        look_sensitivity: camera.look_sensitivity,
-        move_speed: camera.move_speed,
-        boost_multiplier: camera.boost_multiplier,
-    };
+    save_settings(&camera);
 
     blips::restore();
     set_player_control_enabled(true);
@@ -307,6 +341,9 @@ fn cleanup(state: &mut Option<CameraState>) {
 
     if camera.player.valid() && ENTITY::DOES_ENTITY_EXIST(camera.player) {
         PLAYER::DISABLE_PLAYER_FIRING(PLAYER::GET_PLAYER_INDEX() as u64, false);
+        if camera.player_hidden {
+            ENTITY::SET_ENTITY_VISIBLE(camera.player, true);
+        }
         *lock_release() = Some((camera.player, 0.0));
     }
 }
@@ -402,7 +439,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     // Freecam owns the freeze again.
     lock_release().take();
 
-    let settings = *saved_settings();
+    let settings = saved();
     *state = Some(CameraState {
         handle: camera,
         player,
@@ -426,6 +463,9 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         repeat_left: 0.0,
         repeat_right: 0.0,
         enter_guard: 0.0,
+        default_fov_degrees: fov_degrees,
+        spot: 0,
+        player_hidden: false,
     });
 
     raw_mouse::set_capture_active(true);
@@ -484,15 +524,40 @@ fn numpad_delete_pressed() -> bool {
 }
 
 /// Applies a typed value, limited to what the camera can cope with.
-/// Returns the value actually used.
+/// Returns the value actually used. Field of view and roll are in degrees.
 fn set_selected_setting_value(camera: &mut CameraState, value: f32) -> f32 {
-    let (setting, (minimum, maximum)) = match camera.selected_setting {
-        0 => (&mut camera.look_sensitivity, TYPED_LOOK_LIMITS),
-        1 => (&mut camera.move_speed, TYPED_SPEED_LIMITS),
-        _ => (&mut camera.boost_multiplier, TYPED_BOOST_LIMITS),
-    };
-    *setting = value.clamp(minimum, maximum);
-    *setting
+    match camera.selected_setting {
+        ROW_FOV => {
+            camera.target_fov_degrees = value.clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
+            camera.target_fov_degrees
+        }
+        ROW_ROLL => {
+            let limit = MAX_ROLL_RADIANS.to_degrees();
+            let used = value.clamp(-limit, limit);
+            camera.target_orientation.roll = used.to_radians();
+            used
+        }
+        row => {
+            let (setting, (minimum, maximum)) = match row {
+                0 => (&mut camera.look_sensitivity, TYPED_LOOK_LIMITS),
+                1 => (&mut camera.move_speed, TYPED_SPEED_LIMITS),
+                _ => (&mut camera.boost_multiplier, TYPED_BOOST_LIMITS),
+            };
+            *setting = value.clamp(minimum, maximum);
+            *setting
+        }
+    }
+}
+
+/// Puts the selected Camera setting back to how it started.
+fn reset_selected_setting(camera: &mut CameraState) {
+    match camera.selected_setting {
+        0 => camera.look_sensitivity = DEFAULT_LOOK_SENSITIVITY,
+        1 => camera.move_speed = DEFAULT_MOVE_SPEED,
+        2 => camera.boost_multiplier = DEFAULT_BOOST_MULTIPLIER,
+        ROW_FOV => camera.target_fov_degrees = camera.default_fov_degrees,
+        _ => camera.target_orientation.roll = 0.0,
+    }
 }
 
 /// One arrow step along the slider. A typed value outside the slider's range
@@ -503,11 +568,68 @@ fn step_value(current: f32, change: f32, minimum: f32, maximum: f32) -> f32 {
 
 fn adjust_selected_setting(camera: &mut CameraState, direction: f32) {
     let (setting, step, minimum, maximum) = match camera.selected_setting {
+        ROW_FOV => (&mut camera.target_fov_degrees, 1.0, MIN_FOV_DEGREES, MAX_FOV_DEGREES),
+        ROW_ROLL => (
+            &mut camera.target_orientation.roll,
+            1.0f32.to_radians(),
+            -MAX_ROLL_RADIANS,
+            MAX_ROLL_RADIANS,
+        ),
         0 => (&mut camera.look_sensitivity, 0.1, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY),
         1 => (&mut camera.move_speed, 1.0, MIN_MOVE_SPEED, MAX_MOVE_SPEED),
         _ => (&mut camera.boost_multiplier, 0.1, MIN_BOOST_MULTIPLIER, MAX_BOOST_MULTIPLIER),
     };
     *setting = step_value(*setting, direction * step, minimum, maximum);
+}
+
+/// Jumps straight to a saved view, with no glide from the old one.
+fn go_to_spot(camera: &mut CameraState, spot: persist::Spot) {
+    let max_pitch = MAX_PITCH_DEGREES.to_radians();
+    let orientation = EulerAngles {
+        yaw: spot.orientation.yaw,
+        pitch: spot.orientation.pitch.clamp(-max_pitch, max_pitch),
+        roll: spot.orientation.roll.clamp(-MAX_ROLL_RADIANS, MAX_ROLL_RADIANS),
+    };
+    camera.pose.position = spot.position;
+    camera.previous_position = spot.position;
+    camera.pose.orientation = orientation;
+    camera.target_orientation = orientation;
+    camera.fov_degrees = spot.fov_degrees.clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
+    camera.target_fov_degrees = camera.fov_degrees;
+    camera.movement = MoveInput::default();
+}
+
+/// Left or Right on the Tools page. Actions run on a fresh press of Right only,
+/// so holding the key can't repeat them.
+fn use_tool(camera: &mut CameraState, direction: i32, fresh_right: bool) {
+    match camera.selected_setting {
+        ROW_SPOT => {
+            camera.spot = camera.spot.saturating_add_signed(direction as isize).min(persist::SPOTS - 1);
+        }
+        ROW_HIDE => {
+            camera.player_hidden = direction > 0;
+            ENTITY::SET_ENTITY_VISIBLE(camera.player, !camera.player_hidden);
+        }
+        _ if !fresh_right => {}
+        ROW_SAVE_SPOT => {
+            let mut value = saved();
+            value.spots[camera.spot] = Some(persist::Spot {
+                position: camera.pose.position,
+                orientation: camera.target_orientation,
+                fov_degrees: camera.target_fov_degrees,
+            });
+            save(value);
+        }
+        ROW_GO_TO_SPOT => match saved().spots[camera.spot] {
+            Some(spot) => go_to_spot(camera, spot),
+            None => vicehook::notify("SCARLETT: Nothing saved in this spot yet"),
+        },
+        _ => {
+            if let Err(reason) = tools::teleport_below(camera.player, game_vector(camera.pose.position)) {
+                vicehook::notify(&format!("SCARLETT: {reason}"));
+            }
+        }
+    }
 }
 
 /// Whether an arrow should step this tick: once when pressed, then repeatedly
@@ -561,7 +683,12 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
     let Ok(text) = core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]) else {
         return false;
     };
-    let Some(value) = parse_custom_setting_value(text) else {
+    let value = if camera.selected_setting == ROW_ROLL {
+        text.parse::<f32>().ok().filter(|value| value.is_finite())
+    } else {
+        parse_custom_setting_value(text)
+    };
+    let Some(value) = value else {
         return false;
     };
     if set_selected_setting_value(camera, value) != value {
@@ -575,7 +702,7 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
 }
 
 /// How many settings each menu page has, in the order of `menu_ui::PAGES`.
-const PAGE_ROWS: [usize; menu_ui::PAGES.len()] = [3, world::WEATHER_ROWS, world::TIME_ROWS];
+const PAGE_ROWS: [usize; menu_ui::PAGES.len()] = [5, 5, world::WEATHER_ROWS, world::TIME_ROWS];
 
 fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if camera.editing_value {
@@ -609,8 +736,16 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         if vicehook::key_pressed(VK_OEM_PERIOD) {
             append_edit_char(camera, b'.');
         }
+        let minus = vicehook::key_pressed(VK_OEM_MINUS) | vicehook::key_pressed(VK_SUBTRACT);
+        if minus && camera.selected_setting == ROW_ROLL && camera.edit_len == 0 {
+            append_edit_char(camera, b'-');
+        }
         if vicehook::key_pressed(VK_RETURN) && !commit_typed_value(camera) {
-            vicehook::notify("SCARLETT: Enter a number above 0");
+            vicehook::notify(if camera.selected_setting == ROW_ROLL {
+                "SCARLETT: Enter a number"
+            } else {
+                "SCARLETT: Enter a number above 0"
+            });
         }
         return;
     }
@@ -618,7 +753,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     // Consume entry/edit keys outside text-entry mode so a press made
     // before T cannot linger and appear in the value being typed.
     for key in MENU_INPUT_KEYS {
-        if key != VK_T && key != VK_TAB {
+        if key != VK_T && key != VK_TAB && key != VK_BACK {
             let _ = vicehook::key_pressed(key);
         }
     }
@@ -626,8 +761,12 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         camera.menu_page = (camera.menu_page + 1) % menu_ui::PAGES.len();
         camera.selected_setting = 0;
     }
+    let reset = vicehook::key_pressed(VK_BACK);
+    if reset && camera.menu_page == PAGE_CAMERA {
+        reset_selected_setting(camera);
+    }
     // Only the camera's numbers can be typed.
-    if vicehook::key_pressed(VK_T) && camera.menu_page == 0 {
+    if vicehook::key_pressed(VK_T) && camera.menu_page == PAGE_CAMERA {
         camera.editing_value = true;
         camera.edit_buffer = [0; 16];
         camera.edit_len = 0;
@@ -641,14 +780,19 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if vicehook::key_pressed(VK_DOWN) {
         camera.selected_setting = next_setting(camera.selected_setting, false, rows);
     }
-    let arrow = |key, timer: &mut f32| {
-        repeat_step(timer, vicehook::key_pressed(key), vicehook::key_down(key), delta_seconds)
-    };
-    let increase = arrow(VK_RIGHT, &mut camera.repeat_right);
-    let decrease = arrow(VK_LEFT, &mut camera.repeat_left);
+    let fresh_right = vicehook::key_pressed(VK_RIGHT);
+    let increase = repeat_step(&mut camera.repeat_right, fresh_right, vicehook::key_down(VK_RIGHT), delta_seconds);
+    let decrease = repeat_step(
+        &mut camera.repeat_left,
+        vicehook::key_pressed(VK_LEFT),
+        vicehook::key_down(VK_LEFT),
+        delta_seconds,
+    );
     let direction = f32::from(i8::from(increase) - i8::from(decrease));
-    // Step through the long list of weather types slowly enough to see each.
-    if camera.menu_page == 1 && camera.selected_setting == 0 {
+    // Step through long lists slowly enough to see each choice.
+    let is_list = (camera.menu_page == PAGE_WEATHER || camera.menu_page == PAGE_TOOLS)
+        && camera.selected_setting == 0;
+    if is_list {
         if increase {
             camera.repeat_right = camera.repeat_right.max(WEATHER_REPEAT_SECONDS);
         }
@@ -658,8 +802,9 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     }
     if direction != 0.0 {
         match camera.menu_page {
-            0 => adjust_selected_setting(camera, direction),
-            1 => world::adjust_weather(camera.selected_setting, direction as i32),
+            PAGE_CAMERA => adjust_selected_setting(camera, direction),
+            PAGE_TOOLS => use_tool(camera, direction as i32, fresh_right),
+            PAGE_WEATHER => world::adjust_weather(camera.selected_setting, direction as i32),
             _ => world::adjust_time(camera.selected_setting, direction as i32),
         }
     }
@@ -675,6 +820,7 @@ fn draw_settings_menu(camera: &CameraState) {
         value,
         ratio: slider_ratio(current, minimum, maximum),
         custom: current < minimum || current > maximum,
+        slider: true,
     };
     let camera_rows = || {
         [
@@ -699,12 +845,55 @@ fn draw_settings_menu(camera: &CameraState) {
                 MIN_BOOST_MULTIPLIER,
                 MAX_BOOST_MULTIPLIER,
             ),
+            row(
+                "Field of View",
+                format!("{:.0}°", camera.target_fov_degrees),
+                camera.target_fov_degrees,
+                MIN_FOV_DEGREES,
+                MAX_FOV_DEGREES,
+            ),
+            row(
+                "Roll",
+                // Adding zero turns "-0" into "0".
+                format!("{:.0}°", camera.target_orientation.roll.to_degrees().round() + 0.0),
+                camera.target_orientation.roll,
+                -MAX_ROLL_RADIANS,
+                MAX_ROLL_RADIANS,
+            ),
         ]
     };
-    let shown = |(label, value, ratio)| menu_ui::Row { label, value, ratio, custom: false };
+    let tool_rows = || {
+        let filled = saved().spots[camera.spot].is_some();
+        let choice = |label, value: String, ratio| menu_ui::Row { label, value, ratio, custom: false, slider: true };
+        let action = |label, value: &str| menu_ui::Row {
+            label,
+            value: value.to_owned(),
+            ratio: 0.0,
+            custom: false,
+            slider: false,
+        };
+        let state = if filled { "Saved" } else { "Empty" };
+        [
+            choice(
+                "Camera Spot",
+                format!("{} · {state}", camera.spot + 1),
+                camera.spot as f32 / (persist::SPOTS - 1) as f32,
+            ),
+            action("Save Spot", "Press →"),
+            action("Go to Spot", if filled { "Press →" } else { "Empty" }),
+            choice(
+                "Hide Character",
+                if camera.player_hidden { "On" } else { "Off" }.to_owned(),
+                if camera.player_hidden { 1.0 } else { 0.0 },
+            ),
+            action("Teleport Here", "Press →"),
+        ]
+    };
+    let shown = |(label, value, ratio)| menu_ui::Row { label, value, ratio, custom: false, slider: true };
     let rows = match camera.menu_page {
-        0 => camera_rows().into(),
-        1 => world::weather_rows().map(shown).into(),
+        PAGE_CAMERA => camera_rows().into(),
+        PAGE_TOOLS => tool_rows().into(),
+        PAGE_WEATHER => world::weather_rows().map(shown).into(),
         _ => world::time_rows().map(shown).into(),
     };
     let menu = menu_ui::Menu {
@@ -769,6 +958,10 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if enter && !camera.editing_value && camera.enter_guard <= 0.0 {
         camera.menu_open = !camera.menu_open;
         discard_menu_presses();
+        // Saved on closing too, in case the game exits while freecam is on.
+        if !camera.menu_open {
+            save_settings(camera);
+        }
     }
     camera.menu_fade = menu_ui::step_fade(camera.menu_fade, camera.menu_open, delta_seconds);
     if camera.menu_open {
@@ -780,6 +973,10 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     }
 
     blips::update(delta_seconds);
+    // The game can make the character visible again on its own.
+    if camera.player_hidden {
+        ENTITY::SET_ENTITY_VISIBLE(camera.player, false);
+    }
 
     let (mouse_x, mouse_y) = raw_mouse::take();
 
@@ -824,9 +1021,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
     // Yaw is deliberately not wrapped here: wrapping would make smoothing spin
     // the long way round when crossing north.
-    let max_pitch = 89.0f32.to_radians();
+    let max_pitch = MAX_PITCH_DEGREES.to_radians();
     target.pitch = target.pitch.clamp(-max_pitch, max_pitch);
-    target.roll = target.roll.clamp(-1.48, 1.48);
+    target.roll = target.roll.clamp(-MAX_ROLL_RADIANS, MAX_ROLL_RADIANS);
 
     let target = *target;
     let orientation = &mut camera.pose.orientation;
@@ -850,10 +1047,10 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
     let fov_step = FOV_SPEED_DEGREES * delta_seconds;
     if vicehook::key_down(VK_Z) {
-        camera.target_fov_degrees = (camera.target_fov_degrees - fov_step).clamp(15.0, 115.0);
+        camera.target_fov_degrees = (camera.target_fov_degrees - fov_step).clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
     }
     if vicehook::key_down(VK_C) {
-        camera.target_fov_degrees = (camera.target_fov_degrees + fov_step).clamp(15.0, 115.0);
+        camera.target_fov_degrees = (camera.target_fov_degrees + fov_step).clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
     }
     camera.fov_degrees = smooth_toward(
         camera.fov_degrees, camera.target_fov_degrees, FOV_SMOOTHING, delta_seconds,
