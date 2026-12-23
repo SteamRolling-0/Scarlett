@@ -1,4 +1,4 @@
-//! Records the game window to an MP4 while a camera path plays.
+//! Records the game's monitor to an MP4 while a camera path plays.
 //!
 //! The picture is copied from the screen on its own thread, so the game is not
 //! held up, and encoded to H.264 by Windows Media Foundation. There is no sound.
@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 const FRAMES_PER_SECOND: u32 = 30;
 /// Media Foundation counts time in units of 100 nanoseconds.
 const TICKS_PER_SECOND: i64 = 10_000_000;
-const MAX_WIDTH: i32 = 1920;
-const MAX_HEIGHT: i32 = 1080;
-const BITS_PER_SECOND_AT_1080P: u64 = 20_000_000;
+// The largest picture H.264 encoders reliably take.
+const MAX_WIDTH: i32 = 3840;
+const MAX_HEIGHT: i32 = 2160;
+const BITS_PER_SECOND_AT_1080P: u64 = 40_000_000;
+const MAX_BITS_PER_SECOND: u64 = 100_000_000;
 const MAX_LENGTH: Duration = Duration::from_secs(600);
 
 #[repr(C)]
@@ -33,6 +35,12 @@ const MF_MT_FRAME_SIZE: Guid = Guid(0x1652_c33d, 0xd6b2, 0x4012, [0xb8, 0x34, 0x
 const MF_MT_FRAME_RATE: Guid = Guid(0xc459_a2e8, 0x3d2c, 0x4e44, [0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0]);
 const MF_MT_PIXEL_ASPECT_RATIO: Guid = Guid(0xc637_6a1e, 0x8d0a, 0x4027, [0xbe, 0x45, 0x6d, 0x9a, 0x0a, 0xd3, 0x9b, 0xb6]);
 const MF_MT_DEFAULT_STRIDE: Guid = Guid(0x644b_4e48, 0x1e02, 0x4516, [0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6]);
+const MF_MT_MPEG2_PROFILE: Guid = Guid(0xad76_a80b, 0x2d5c, 0x4e0b, [0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36]);
+const MF_ENABLE_HARDWARE: Guid = Guid(0xa634_a91c, 0x822b, 0x41b9, [0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0]);
+const H264_HIGH_PROFILE: u32 = 100;
+const NEAREST_MONITOR: u32 = 2;
+/// Per-monitor DPI awareness, version 2: sizes are in real pixels.
+const REAL_PIXELS: isize = -4;
 const MF_MEDIA_TYPE_VIDEO: Guid = media_guid(0x7364_6976);
 const MF_VIDEO_FORMAT_H264: Guid = media_guid(0x3436_3248);
 const MF_VIDEO_FORMAT_RGB32: Guid = media_guid(22);
@@ -40,6 +48,14 @@ const MF_VERSION: u32 = 0x0002_0070;
 const PROGRESSIVE: u32 = 2;
 const SOURCE_COPY: u32 = 0x00CC_0020;
 const HALFTONE: i32 = 4;
+
+#[repr(C)]
+struct MonitorInfo {
+    size: u32,
+    monitor: Rect,
+    work: Rect,
+    flags: u32,
+}
 
 #[repr(C)]
 struct Point {
@@ -64,8 +80,9 @@ struct BitmapHeader {
 extern "system" {
     fn GetDC(window: *mut c_void) -> *mut c_void;
     fn ReleaseDC(window: *mut c_void, dc: *mut c_void) -> i32;
-    fn GetClientRect(window: *mut c_void, rect: *mut Rect) -> i32;
-    fn ClientToScreen(window: *mut c_void, point: *mut Point) -> i32;
+    fn MonitorFromWindow(window: *mut c_void, fallback: u32) -> *mut c_void;
+    fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     fn GetForegroundWindow() -> *mut c_void;
 }
 
@@ -106,6 +123,7 @@ extern "system" {
     fn MFCreateMediaType(media_type: *mut *mut c_void) -> i32;
     fn MFCreateMemoryBuffer(length: u32, buffer: *mut *mut c_void) -> i32;
     fn MFCreateSample(sample: *mut *mut c_void) -> i32;
+    fn MFCreateAttributes(attributes: *mut *mut c_void, initial_size: u32) -> i32;
 }
 
 #[link(name = "mfreadwrite")]
@@ -207,19 +225,33 @@ struct Mp4 {
 }
 
 impl Mp4 {
+    /// Tries the graphics card's encoder and the sharper H.264 profile first,
+    /// then plain settings for machines that refuse them.
     fn create(file: &Path, width: u32, height: u32) -> Result<Self, String> {
+        Self::open(file, width, height, true).or_else(|_| {
+            let _ = std::fs::remove_file(file);
+            Self::open(file, width, height, false)
+        })
+    }
+
+    fn open(file: &Path, width: u32, height: u32, best: bool) -> Result<Self, String> {
+        let attributes = Com::created(|out| unsafe { MFCreateAttributes(out, 1) }, "Creating video options")?;
+        set_u32(&attributes, &MF_ENABLE_HARDWARE, u32::from(best))?;
         let url: Vec<u16> = file.to_string_lossy().encode_utf16().chain(Some(0)).collect();
         let writer = Com::created(
             |out| unsafe {
-                MFCreateSinkWriterFromURL(url.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut(), out)
+                MFCreateSinkWriterFromURL(url.as_ptr(), core::ptr::null_mut(), attributes.0, out)
             },
             "Creating the video file",
         )?;
 
         let output = video_type(&MF_VIDEO_FORMAT_H264, width, height)?;
         let pixels = u64::from(width) * u64::from(height);
-        let bitrate = (BITS_PER_SECOND_AT_1080P * pixels / (1920 * 1080)).max(2_000_000);
-        set_u32(&output, &MF_MT_AVG_BITRATE, bitrate.min(u64::from(u32::MAX)) as u32)?;
+        let bitrate = (BITS_PER_SECOND_AT_1080P * pixels / (1920 * 1080)).clamp(4_000_000, MAX_BITS_PER_SECOND);
+        set_u32(&output, &MF_MT_AVG_BITRATE, bitrate as u32)?;
+        if best {
+            set_u32(&output, &MF_MT_MPEG2_PROFILE, H264_HIGH_PROFILE)?;
+        }
         let input = video_type(&MF_VIDEO_FORMAT_RGB32, width, height)?;
         // A negative stride says the bottom row comes first.
         set_u32(&input, &MF_MT_DEFAULT_STRIDE, (-(width as i32 * 4)) as u32)?;
@@ -302,7 +334,7 @@ impl Drop for Media {
     }
 }
 
-/// Copies what is on screen over the game window into a buffer.
+/// Copies the monitor the game is on into a buffer.
 struct Grabber {
     window: *mut c_void,
     screen: *mut c_void,
@@ -314,7 +346,7 @@ struct Grabber {
     height: i32,
 }
 
-/// The size of the video for a window: at most 1080p, and even both ways.
+/// The size of the video for a monitor: its own, up to 4K, and even both ways.
 fn video_size(width: i32, height: i32) -> (i32, i32) {
     let scale = (f64::from(MAX_WIDTH) / f64::from(width.max(1)))
         .min(f64::from(MAX_HEIGHT) / f64::from(height.max(1)))
@@ -323,21 +355,26 @@ fn video_size(width: i32, height: i32) -> (i32, i32) {
     (even(width), even(height))
 }
 
-/// Where the inside of the window is on screen, and its size.
-fn client_area(window: *mut c_void) -> Option<(Point, i32, i32)> {
-    let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-    let mut origin = Point { x: 0, y: 0 };
-    let found = unsafe {
-        GetClientRect(window, &mut rect) != 0 && ClientToScreen(window, &mut origin) != 0
+/// Where the monitor showing the window is, and its size.
+fn monitor_area(window: *mut c_void) -> Option<(Point, i32, i32)> {
+    let empty = || Rect { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut info = MonitorInfo {
+        size: core::mem::size_of::<MonitorInfo>() as u32,
+        monitor: empty(),
+        work: empty(),
+        flags: 0,
     };
-    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-    (found && width > 1 && height > 1).then_some((origin, width, height))
+    let found = !window.is_null()
+        && unsafe { GetMonitorInfoW(MonitorFromWindow(window, NEAREST_MONITOR), &mut info) != 0 };
+    let area = info.monitor;
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+    (found && width > 1 && height > 1).then_some((Point { x: area.left, y: area.top }, width, height))
 }
 
 impl Grabber {
     fn new(window: *mut c_void) -> Result<Self, String> {
-        let (_, window_width, window_height) = client_area(window).ok_or("The game window was not found")?;
-        let (width, height) = video_size(window_width, window_height);
+        let (_, screen_width, screen_height) = monitor_area(window).ok_or("The game's monitor was not found")?;
+        let (width, height) = video_size(screen_width, screen_height);
         let mut grabber = Self {
             window,
             screen: core::ptr::null_mut(),
@@ -380,7 +417,7 @@ impl Grabber {
         if unsafe { GetForegroundWindow() } != self.window {
             return None;
         }
-        let (origin, width, height) = client_area(self.window)?;
+        let (origin, width, height) = monitor_area(self.window)?;
         let copied = unsafe {
             let copied = StretchBlt(
                 self.memory, 0, 0, self.width, self.height,
@@ -429,7 +466,16 @@ fn new_file() -> Result<PathBuf, String> {
     Ok(folder.join(file_name(time)))
 }
 
-fn record(window: *mut c_void, stop: &AtomicBool) -> Result<PathBuf, String> {
+/// A finished video.
+pub struct Video {
+    pub file: PathBuf,
+    /// Size and frame count, for the log.
+    pub details: String,
+}
+
+fn record(window: *mut c_void, stop: &AtomicBool) -> Result<Video, String> {
+    // Without this, display scaling can report a smaller screen than there is.
+    unsafe { SetThreadDpiAwarenessContext(REAL_PIXELS) };
     // Dropped last, after everything that uses it.
     let _media = Media::start()?;
     let mut grabber = Grabber::new(window)?;
@@ -456,12 +502,18 @@ fn record(window: *mut c_void, stop: &AtomicBool) -> Result<PathBuf, String> {
         return Err("No frames were captured".to_owned());
     }
     video.finish()?;
-    Ok(file)
+    let details = format!(
+        "{}x{}, {frames} frames in {:.1} s",
+        grabber.width,
+        grabber.height,
+        started.elapsed().as_secs_f32()
+    );
+    Ok(Video { file, details })
 }
 
 struct Job {
     stop: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    result: Arc<Mutex<Option<Result<Video, String>>>>,
 }
 
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
@@ -500,7 +552,7 @@ pub fn stop() {
 }
 
 /// The saved file or the reason it failed, once, when a recording has ended.
-pub fn take_result() -> Option<Result<PathBuf, String>> {
+pub fn take_result() -> Option<Result<Video, String>> {
     let mut job = lock(&JOB);
     let result = lock(&job.as_ref()?.result).take()?;
     *job = None;
@@ -527,33 +579,35 @@ mod tests {
     #[test]
     fn video_size_is_even_and_at_most_1080p() {
         assert_eq!(video_size(1920, 1080), (1920, 1080));
-        assert_eq!(video_size(2560, 1440), (1920, 1080));
+        assert_eq!(video_size(2560, 1440), (2560, 1440));
         assert_eq!(video_size(1281, 721), (1280, 720));
-        assert_eq!(video_size(3440, 1440), (1920, 804));
+        assert_eq!(video_size(5120, 1440), (3840, 1080));
         assert_eq!(file_name([2026, 3, 0, 4, 5, 6, 7, 0]), "scarlett_2026-03-04_05-06-07.mp4");
     }
 
     /// Runs the real Windows encoder, so only on Windows.
     #[cfg(windows)]
     #[test]
-    fn writes_a_playable_mp4() {
-        let file = std::env::temp_dir().join(format!("scarlett-test-{}.mp4", std::process::id()));
-        {
-            let _media = Media::start().expect("Media Foundation");
-            let mut video = Mp4::create(&file, 640, 360).expect("an H.264 writer");
-            let mut frame = vec![0u8; 640 * 360 * 4];
-            for index in 0..30i64 {
-                frame.fill((index * 8) as u8);
-                video
-                    .write(&frame, index * TICKS_PER_SECOND / i64::from(FRAMES_PER_SECOND))
-                    .expect("a frame");
+    fn writes_a_playable_mp4_up_to_4k() {
+        for (width, height) in [(640, 360), (2560, 1440), (3840, 2160)] {
+            let file = std::env::temp_dir().join(format!("scarlett-test-{}-{width}.mp4", std::process::id()));
+            {
+                let _media = Media::start().expect("Media Foundation");
+                let mut video = Mp4::create(&file, width, height).expect("an H.264 writer");
+                let mut frame = vec![0u8; (width * height * 4) as usize];
+                for index in 0..10i64 {
+                    frame.fill((index * 25) as u8);
+                    video
+                        .write(&frame, index * TICKS_PER_SECOND / i64::from(FRAMES_PER_SECOND))
+                        .expect("a frame");
+                }
+                video.finish().expect("a finished file");
             }
-            video.finish().expect("a finished file");
+            let bytes = std::fs::read(&file).expect("the video file");
+            let _ = std::fs::remove_file(&file);
+            let has = |tag: &[u8]| bytes.windows(4).any(|window| window == tag);
+            // The file type, the index written on finishing, and an H.264 track.
+            assert!(has(b"ftyp") && has(b"moov") && has(b"avc1"), "{width}x{height}");
         }
-        let bytes = std::fs::read(&file).expect("the video file");
-        let _ = std::fs::remove_file(&file);
-        let has = |tag: &[u8]| bytes.windows(4).any(|window| window == tag);
-        // The file type, the index written on finishing, and an H.264 track.
-        assert!(has(b"ftyp") && has(b"moov") && has(b"avc1"));
     }
 }

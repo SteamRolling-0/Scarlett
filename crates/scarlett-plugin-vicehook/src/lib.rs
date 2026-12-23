@@ -81,7 +81,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 32";
+const BUILD: &str = "build 33";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -1075,7 +1075,10 @@ fn update_recording(camera: &mut CameraState) {
 /// file can finish saving after freecam has been turned off.
 fn report_recording() {
     match recorder::take_result() {
-        Some(Ok(file)) => vicehook::notify(&format!("SCARLETT: Video saved to {}", file.display())),
+        Some(Ok(video)) => {
+            vicehook::log(&format!("SCARLETT: Recorded {}", video.details));
+            vicehook::notify(&format!("SCARLETT: Video saved to {}", video.file.display()));
+        }
         Some(Err(reason)) => {
             vicehook::log(&format!("SCARLETT: Recording failed: {reason}"));
             vicehook::notify(&format!("SCARLETT: Recording failed: {reason}"));
