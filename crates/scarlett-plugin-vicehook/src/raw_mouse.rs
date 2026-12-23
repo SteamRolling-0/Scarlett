@@ -241,7 +241,7 @@ pub fn start() -> bool {
         hook_keyboard(game_window, input_window);
 
         RAW_READY.store(true, Ordering::Release);
-        vicehook::log("SCARLETT: attached to GTA VI mouse-input window procedure");
+        vicehook::log("SCARLETT: Attached to GTA VI mouse-input window procedure");
         true
     }
 }
@@ -259,12 +259,12 @@ unsafe fn hook_keyboard(game_window: *mut c_void, input_window: *mut c_void) {
     }
     let previous = GetWindowLongPtrW(game_window, GWLP_WNDPROC);
     if previous == 0 {
-        vicehook::log("SCARLETT: could not read the game's keyboard window procedure");
+        vicehook::log("SCARLETT: Could not read the game's keyboard window procedure");
         return;
     }
     let installed = SetWindowLongPtrW(game_window, GWLP_WNDPROC, keyboard_window_proc as *const () as isize);
     if installed == 0 {
-        vicehook::log("SCARLETT: could not attach the game's keyboard window procedure");
+        vicehook::log("SCARLETT: Could not attach the game's keyboard window procedure");
         return;
     }
     PREVIOUS_KEYBOARD_WNDPROC.store(installed, Ordering::Release);
