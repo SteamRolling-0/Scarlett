@@ -81,7 +81,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 35";
+const BUILD: &str = "build 36";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -120,6 +120,10 @@ const MIN_RELEASE_SECONDS: f32 = 0.5;
 const MAX_RELEASE_SECONDS: f32 = 5.0;
 /// Radius around the camera asked for in high detail while recording.
 const HD_AREA_METRES: f32 = 500.0;
+/// The high-detail area follows the camera once it has moved this far.
+const HD_AREA_STEP_METRES: f32 = 50.0;
+/// Video seconds held on the last point, so the ending is not cut short.
+const RECORD_TAIL_SECONDS: f32 = 0.5;
 const ROLL_SPEED_DEGREES: f32 = 24.0;
 const MAX_ROLL_RADIANS: f32 = 1.48;
 const MAX_PITCH_DEGREES: f32 = 89.0;
@@ -187,6 +191,10 @@ struct CameraState {
     recording_started: bool,
     /// Whether the world is currently slowed for recording.
     slowed: bool,
+    /// Where on the path the video began.
+    record_from: Option<f32>,
+    /// The centre of the high-detail area, while one is set.
+    hd_area: Option<Vec3>,
 }
 
 /// Menu settings and camera spots; read from disk the first time they're needed.
@@ -353,12 +361,12 @@ fn wrap_yaw(current: &mut f32, target: &mut f32) {
 
 fn cleanup(state: &mut Option<CameraState>) {
     recorder::stop();
-    STREAMING::CLEAR_HD_AREA();
     raw_mouse::stop();
     let Some(mut camera) = state.take() else {
         return;
     };
     restore_speed(&mut camera);
+    clear_hd_area(&mut camera);
 
     save_settings(&camera);
 
@@ -503,6 +511,8 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         playing: None,
         recording_started: false,
         slowed: false,
+        record_from: None,
+        hd_area: None,
     });
 
     raw_mouse::set_capture_active(true);
@@ -686,15 +696,22 @@ fn start_playback(camera: &mut CameraState) {
     camera.editing_value = false;
     camera.playing = Some(0.0);
     camera.recording_started = false;
+    camera.record_from = None;
     // Keep any changed timings even if the game closes mid-shot.
     save(saved());
 }
 
 fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
-    // The camera slows with the world while frames are being captured.
-    let speed = if recorder::is_capturing() { recorder::RENDER_SPEED } else { 1.0 };
-    let elapsed = elapsed + delta_seconds * speed;
-    let Some((view, finished)) = playback::view_at(&saved(), elapsed) else {
+    // While recording, the path follows the video's own clock, so the two
+    // cannot drift apart. It waits while the encoder starts.
+    let phase = recorder::phase();
+    let elapsed = match phase {
+        recorder::Phase::Idle => elapsed + delta_seconds,
+        recorder::Phase::Starting => elapsed,
+        recorder::Phase::Capturing(video_seconds) => *camera.record_from.get_or_insert(elapsed) + video_seconds,
+    };
+    let value = saved();
+    let Some((view, finished)) = playback::view_at(&value, elapsed) else {
         camera.playing = None;
         return;
     };
@@ -709,7 +726,9 @@ fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
     camera.fov_degrees = view.fov_degrees.clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
     camera.target_fov_degrees = camera.fov_degrees;
     camera.pose.vertical_fov_radians = camera.fov_degrees.to_radians();
-    camera.playing = (!finished).then_some(elapsed);
+    let holding_tail = matches!(phase, recorder::Phase::Capturing(_))
+        && elapsed < value.path_delay + value.path_duration + RECORD_TAIL_SECONDS;
+    camera.playing = (!finished || holding_tail).then_some(elapsed);
 }
 
 /// Left or Right on the Path page. Actions run on a fresh press of Right only.
@@ -1073,7 +1092,7 @@ fn draw_settings_menu(camera: &CameraState) {
 fn update_recording(camera: &mut CameraState) {
     let Some(elapsed) = camera.playing else {
         recorder::stop();
-        STREAMING::CLEAR_HD_AREA();
+        clear_hd_area(camera);
         restore_speed(camera);
         return;
     };
@@ -1082,18 +1101,33 @@ fn update_recording(camera: &mut CameraState) {
         return;
     };
     // From the start delay on, so scenery has time to load before recording.
-    STREAMING::SET_HD_AREA(game_vector(camera.pose.position), HD_AREA_METRES);
+    // Only moved now and then, so loading is not restarted every tick.
+    let position = camera.pose.position;
+    let moved_far = camera.hd_area.is_none_or(|centre| {
+        let (x, y, z) = (position.x - centre.x, position.y - centre.y, position.z - centre.z);
+        x * x + y * y + z * z > HD_AREA_STEP_METRES * HD_AREA_STEP_METRES
+    });
+    if moved_far {
+        STREAMING::SET_HD_AREA(game_vector(position), HD_AREA_METRES);
+        camera.hd_area = Some(position);
+    }
     if !camera.recording_started && elapsed >= value.path_delay && camera.menu_fade <= 0.0 {
         camera.recording_started = true;
         if let Err(reason) = recorder::start(raw_mouse::game_window(), format) {
             vicehook::notify(&format!("SCARLETT: {reason}"));
         }
     }
-    if recorder::is_capturing() {
+    if recorder::phase() == recorder::Phase::Idle {
+        restore_speed(camera);
+    } else {
         MISC::SET_TIME_SCALE(recorder::RENDER_SPEED);
         camera.slowed = true;
-    } else {
-        restore_speed(camera);
+    }
+}
+
+fn clear_hd_area(camera: &mut CameraState) {
+    if camera.hd_area.take().is_some() {
+        STREAMING::CLEAR_HD_AREA();
     }
 }
 

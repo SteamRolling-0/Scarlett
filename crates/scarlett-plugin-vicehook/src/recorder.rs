@@ -67,6 +67,7 @@ const MF_VIDEO_FORMAT_RGB32: Guid = media_guid(22);
 const MF_VERSION: u32 = 0x0002_0070;
 const PROGRESSIVE: u32 = 2;
 const SOURCE_COPY: u32 = 0x00CC_0020;
+const COLOR_ON_COLOR: i32 = 3;
 const HALFTONE: i32 = 4;
 
 #[repr(C)]
@@ -120,6 +121,11 @@ extern "system" {
     ) -> *mut c_void;
     fn SelectObject(dc: *mut c_void, object: *mut c_void) -> *mut c_void;
     fn DeleteObject(object: *mut c_void) -> i32;
+    fn BitBlt(
+        to: *mut c_void, x: i32, y: i32, width: i32, height: i32,
+        from: *mut c_void, from_x: i32, from_y: i32,
+        operation: u32,
+    ) -> i32;
     fn StretchBlt(
         to: *mut c_void, x: i32, y: i32, width: i32, height: i32,
         from: *mut c_void, from_x: i32, from_y: i32, from_width: i32, from_height: i32,
@@ -430,8 +436,6 @@ impl Grabber {
                 return Err("Could not prepare the screen copy".to_owned());
             }
             grabber.previous = SelectObject(grabber.memory, grabber.bitmap);
-            SetStretchBltMode(grabber.memory, HALFTONE);
-            SetBrushOrgEx(grabber.memory, 0, 0, core::ptr::null_mut());
         }
         Ok(grabber)
     }
@@ -443,11 +447,20 @@ impl Grabber {
         }
         let (origin, width, height) = monitor_area(self.window)?;
         let copied = unsafe {
-            let copied = StretchBlt(
-                self.memory, 0, 0, self.width, self.height,
-                self.screen, origin.x, origin.y, width, height,
-                SOURCE_COPY,
-            );
+            let copied = if (width, height) == (self.width, self.height) {
+                // A straight copy, much cheaper than going through the scaler.
+                BitBlt(self.memory, 0, 0, width, height, self.screen, origin.x, origin.y, SOURCE_COPY)
+            } else {
+                // Averaging only helps when shrinking; enlarging can be quick.
+                let shrinking = self.height < height;
+                SetStretchBltMode(self.memory, if shrinking { HALFTONE } else { COLOR_ON_COLOR });
+                SetBrushOrgEx(self.memory, 0, 0, core::ptr::null_mut());
+                StretchBlt(
+                    self.memory, 0, 0, self.width, self.height,
+                    self.screen, origin.x, origin.y, width, height,
+                    SOURCE_COPY,
+                )
+            };
             GdiFlush();
             copied
         };
@@ -497,7 +510,12 @@ pub struct Video {
     pub details: String,
 }
 
-fn record(window: *mut c_void, format: &Format, stop: &AtomicBool) -> Result<Video, String> {
+fn record(
+    window: *mut c_void,
+    format: &Format,
+    stop: &AtomicBool,
+    clock: &Mutex<Option<Instant>>,
+) -> Result<Video, String> {
     // Without this, display scaling can report a smaller screen than there is.
     unsafe { SetThreadDpiAwarenessContext(REAL_PIXELS) };
     // Dropped last, after everything that uses it.
@@ -513,13 +531,19 @@ fn record(window: *mut c_void, format: &Format, stop: &AtomicBool) -> Result<Vid
 
     // Real time between frames; the world only moves a quarter as far in it.
     let frame_length = Duration::from_secs_f32(1.0 / (format.frames_per_second as f32 * RENDER_SPEED));
+    // The camera waits for this, so the path and the video start together.
     let started = Instant::now();
+    *lock(clock) = Some(started);
     let mut next = started;
     let mut frames = 0u32;
     while !stop.load(Ordering::Acquire) && started.elapsed() < MAX_LENGTH {
         let time = (started.elapsed().as_secs_f64() * f64::from(RENDER_SPEED) * TICKS_PER_SECOND as f64) as i64;
         if let Some(frame) = grabber.grab() {
-            video.write(frame, time)?;
+            if let Err(error) = video.write(frame, time) {
+                drop(video);
+                let _ = std::fs::remove_file(&file);
+                return Err(error);
+            }
             frames += 1;
         }
         // If copying fell behind, carry on from now instead of rushing.
@@ -532,7 +556,11 @@ fn record(window: *mut c_void, format: &Format, stop: &AtomicBool) -> Result<Vid
         return Err("No frames were captured".to_owned());
     }
     let encoder = if video.best { "high quality" } else { "basic" };
-    video.finish()?;
+    if let Err(error) = video.finish() {
+        // An unfinished MP4 cannot be played.
+        let _ = std::fs::remove_file(&file);
+        return Err(error);
+    }
     let details = format!(
         "{}x{} at {} fps, {frames} frames for {:.1} s of video, {encoder} encoder settings",
         grabber.width,
@@ -545,6 +573,8 @@ fn record(window: *mut c_void, format: &Format, stop: &AtomicBool) -> Result<Vid
 
 struct Job {
     stop: Arc<AtomicBool>,
+    /// When the first frame was due; empty while the encoder is starting.
+    clock: Arc<Mutex<Option<Instant>>>,
     result: Arc<Mutex<Option<Result<Video, String>>>>,
 }
 
@@ -554,11 +584,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Whether frames are being captured, so the world should be slowed.
-pub fn is_capturing() -> bool {
-    lock(&JOB)
-        .as_ref()
-        .is_some_and(|job| !job.stop.load(Ordering::Acquire) && lock(&job.result).is_none())
+#[derive(Clone, Copy, PartialEq)]
+pub enum Phase {
+    /// Not recording.
+    Idle,
+    /// The encoder is being set up.
+    Starting,
+    /// Frames are being captured; this many seconds of video so far.
+    Capturing(f32),
+}
+
+pub fn phase() -> Phase {
+    let job = lock(&JOB);
+    match job.as_ref() {
+        Some(job) if !job.stop.load(Ordering::Acquire) && lock(&job.result).is_none() => {
+            lock(&job.clock).map_or(Phase::Starting, |started| {
+                Phase::Capturing(started.elapsed().as_secs_f32() * RENDER_SPEED)
+            })
+        }
+        _ => Phase::Idle,
+    }
 }
 
 /// Starts recording `window` in `FORMATS[format]`. The outcome arrives through
@@ -571,17 +616,18 @@ pub fn start(window: *mut c_void, format: usize) -> Result<(), String> {
     }
     let stop = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None));
-    let (stop_flag, outcome) = (stop.clone(), result.clone());
+    let clock = Arc::new(Mutex::new(None));
+    let (stop_flag, outcome, start_clock) = (stop.clone(), result.clone(), clock.clone());
     let window = window as usize;
     std::thread::Builder::new()
         .name("scarlett-recorder".to_owned())
         .spawn(move || {
-            let recorded = std::panic::catch_unwind(|| record(window as *mut c_void, format, &stop_flag))
+            let recorded = std::panic::catch_unwind(|| record(window as *mut c_void, format, &stop_flag, &start_clock))
                 .unwrap_or_else(|_| Err("The recorder stopped unexpectedly".to_owned()));
             *lock(&outcome) = Some(recorded);
         })
         .map_err(|error| format!("Could not start recording: {error}"))?;
-    *job = Some(Job { stop, result });
+    *job = Some(Job { stop, clock, result });
     Ok(())
 }
 
