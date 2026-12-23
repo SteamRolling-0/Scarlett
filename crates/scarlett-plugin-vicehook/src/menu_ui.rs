@@ -18,7 +18,7 @@ const FOOTER_SPACE: f32 = 0.062;
 const PADDING: f32 = 0.028;
 const ROW_HEIGHT: f32 = 0.098;
 const ROW_GAP: f32 = 0.012;
-pub const PAGES: [&str; 4] = ["Camera", "Weather", "Time", "Visuals"];
+pub const PAGES: [&str; 3] = ["Camera", "Weather", "Time"];
 
 const TEXT: u32 = 0xF4F7F9FF;
 const MUTED: u32 = 0x8D99A8FF;

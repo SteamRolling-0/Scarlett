@@ -1,8 +1,8 @@
-//! Controls for the menu's Weather, Time and Visuals pages. These are
+//! Controls for the menu's Weather and Time pages. These are
 //! game-wide, so they stay as chosen when freecam is turned off.
 
 use std::sync::{Mutex, MutexGuard};
-use vicehook::natives::{CLOCK, GRAPHICS, MISC};
+use vicehook::natives::{CLOCK, MISC};
 
 /// (name shown, game name). Position 0 in the menu is the game's own weather,
 /// so these start at 1.
@@ -41,31 +41,6 @@ const WEATHERS: [(&str, &str); 33] = [
     ("Hurricane", "AM_Hurricane"),
     ("Sandstorm", "SandStorm"),
 ];
-/// The game's own visual filters ("time-cycle modifiers"), by name shown and
-/// game name. Position 0 in the menu is no filter, so these start at 1.
-const FILTERS: [(&str, &str); 16] = [
-    ("Black and white", "blackNwhite"),
-    ("Cinema", "cinema"),
-    ("Colour temp +", "PhotoMode_ColorTempMax"),
-    ("Colour temp -", "PhotoMode_ColorTempMin"),
-    ("Vivid", "PhotoMode_VibrancyMax"),
-    ("Muted", "PhotoMode_VibrancyMin"),
-    ("Bloom", "PhotoMode_BloomMax"),
-    ("Colour fringe", "PhotoMode_ChromaticAberration"),
-    ("Deep shadows", "PhotoMode_ShadowsDark"),
-    ("Mirrored", "PhotoMode_TransformMirrorX"),
-    ("Film look 1", "PhotoMode_FilterSpecial05"),
-    ("Film look 2", "PhotoMode_FilterSpecial06"),
-    ("Film look 3", "PhotoMode_FilterSpecial07"),
-    ("Film look 4", "PhotoMode_FilterSpecial08"),
-    ("Film look 5", "PhotoMode_FilterSpecial09"),
-    ("Film look 6", "PhotoMode_FilterSpecial10"),
-];
-/// Filter strength is chosen in tenths, from 10% to 100%.
-const FULL_STRENGTH: usize = 10;
-/// Exposure moves in quarter steps either side of the game's own.
-const EXPOSURE_STEPS: i32 = 8;
-const EXPOSURE_STEP: f32 = 0.25;
 const TIME_STEP_MINUTES: i32 = 30;
 const DAY_MINUTES: i32 = 24 * 60;
 
@@ -76,10 +51,6 @@ struct World {
     original_weather: u32,
     weather_frozen: bool,
     clock_frozen: bool,
-    filter: usize,
-    filter_strength: usize,
-    /// In steps of `EXPOSURE_STEP`; 0 is the game's own.
-    exposure: i32,
 }
 
 static WORLD: Mutex<World> = Mutex::new(World {
@@ -87,9 +58,6 @@ static WORLD: Mutex<World> = Mutex::new(World {
     original_weather: 0,
     weather_frozen: false,
     clock_frozen: false,
-    filter: 0,
-    filter_strength: FULL_STRENGTH,
-    exposure: 0,
 });
 
 fn world() -> MutexGuard<'static, World> {
@@ -111,25 +79,6 @@ pub fn weather_rows() -> [Shown; 2] {
     ]
 }
 
-pub fn visual_rows() -> [Shown; 3] {
-    let state = *world();
-    let filter = state.filter.checked_sub(1).map_or("None", |index| FILTERS[index].0);
-    let exposure = if state.exposure == 0 {
-        "Game default".to_owned()
-    } else {
-        format!("{:+.2}", state.exposure as f32 * EXPOSURE_STEP)
-    };
-    [
-        ("Filter", filter.to_owned(), state.filter as f32 / FILTERS.len() as f32),
-        (
-            "Filter strength",
-            format!("{}%", state.filter_strength * 10),
-            state.filter_strength as f32 / FULL_STRENGTH as f32,
-        ),
-        ("Exposure", exposure, (state.exposure + EXPOSURE_STEPS) as f32 / (EXPOSURE_STEPS * 2) as f32),
-    ]
-}
-
 pub fn time_rows() -> [Shown; 3] {
     let frozen = world().clock_frozen;
     let minutes = now_minutes();
@@ -145,57 +94,6 @@ pub fn adjust_weather(row: usize, direction: i32) {
     match row {
         0 => change_weather(direction),
         _ => set_weather_frozen(direction > 0),
-    }
-}
-
-/// One arrow step on the Visuals page.
-pub fn adjust_visuals(row: usize, direction: i32) {
-    let mut state = world();
-    match row {
-        0 => {
-            let next = step_position(state.filter, direction, FILTERS.len());
-            if next != state.filter {
-                state.filter = next;
-                apply_filter(*state);
-            }
-        }
-        1 => {
-            state.filter_strength = step_position(state.filter_strength, direction, FULL_STRENGTH).max(1);
-            if state.filter != 0 {
-                GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(strength(*state));
-            }
-        }
-        _ => {
-            state.exposure = (state.exposure + direction).clamp(-EXPOSURE_STEPS, EXPOSURE_STEPS);
-            apply_exposure(state.exposure);
-        }
-    }
-}
-
-fn strength(state: World) -> f32 {
-    state.filter_strength as f32 / FULL_STRENGTH as f32
-}
-
-fn apply_filter(state: World) {
-    match state.filter.checked_sub(1) {
-        Some(index) => {
-            let name = crate::joaat(FILTERS[index].1);
-            GRAPHICS::SET_TRANSITION_TIMECYCLE_MODIFIER(name as i32, 0.0);
-            GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(strength(state));
-        }
-        None => {
-            GRAPHICS::CLEAR_TIMECYCLE_MODIFIER();
-            GRAPHICS::SET_TIMECYCLE_MODIFIER_STRENGTH(1.0);
-        }
-    }
-}
-
-fn apply_exposure(steps: i32) {
-    let variable = crate::joaat("postfx_exposure");
-    if steps == 0 {
-        unsafe { vicehook::sys::timecycleVarClear(variable) };
-    } else if unsafe { vicehook::sys::timecycleVarSet(variable, steps as f32 * EXPOSURE_STEP) } == 0 {
-        vicehook::log("SCARLETT: Exposure is not available on this game build");
     }
 }
 
@@ -218,12 +116,6 @@ pub fn release() {
     }
     if state.weather_frozen {
         set_weather_frozen(false);
-    }
-    if state.filter != 0 {
-        apply_filter(World { filter: 0, ..state });
-    }
-    if state.exposure != 0 {
-        apply_exposure(0);
     }
 }
 
