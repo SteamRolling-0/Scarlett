@@ -6,6 +6,7 @@ mod menu_ui;
 mod persist;
 mod playback;
 mod raw_mouse;
+mod recorder;
 mod tools;
 mod world;
 
@@ -80,7 +81,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 31";
+const BUILD: &str = "build 32";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -134,7 +135,8 @@ const ROW_CLEAR_PATH: usize = 2;
 const ROW_DURATION: usize = 3;
 const ROW_DELAY: usize = 4;
 const ROW_SMOOTH: usize = 5;
-const ROW_PLAY: usize = 6;
+const ROW_RECORD: usize = 6;
+const ROW_PLAY: usize = 7;
 // Settings on the Camera page.
 const ROW_FOV: usize = 3;
 const ROW_ROLL: usize = 4;
@@ -179,6 +181,8 @@ struct CameraState {
     player_hidden: bool,
     /// Seconds since Play, while the camera path is running.
     playing: Option<f32>,
+    /// Whether this run of the path has already tried to start a video.
+    recording_started: bool,
 }
 
 /// Menu settings and camera spots; read from disk the first time they're needed.
@@ -196,6 +200,7 @@ fn saved() -> persist::Saved {
             path_duration: 10.0,
             path_delay: 3.0,
             path_smooth: true,
+            path_record: false,
         };
         persist::load(defaults, [TYPED_LOOK_LIMITS, TYPED_SPEED_LIMITS, TYPED_BOOST_LIMITS])
     })
@@ -343,6 +348,7 @@ fn wrap_yaw(current: &mut f32, target: &mut f32) {
 }
 
 fn cleanup(state: &mut Option<CameraState>) {
+    recorder::stop();
     raw_mouse::stop();
     let Some(camera) = state.take() else {
         return;
@@ -489,6 +495,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         spot: 0,
         player_hidden: false,
         playing: None,
+        recording_started: false,
     });
 
     raw_mouse::set_capture_active(true);
@@ -671,6 +678,7 @@ fn start_playback(camera: &mut CameraState) {
     camera.menu_open = false;
     camera.editing_value = false;
     camera.playing = Some(0.0);
+    camera.recording_started = false;
     // Keep any changed timings even if the game closes mid-shot.
     save(saved());
 }
@@ -710,6 +718,7 @@ fn use_path(camera: &mut CameraState, direction: i32, fresh_right: bool) {
             value.path_delay = (value.path_delay + step).clamp(minimum, maximum);
         }
         ROW_SMOOTH => value.path_smooth = direction > 0,
+        ROW_RECORD => value.path_record = direction > 0,
         _ if !fresh_right => return,
         ROW_ADD_POINT => match value.path.get_mut(count) {
             Some(slot) => *slot = Some(current_view(camera)),
@@ -812,7 +821,7 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
 }
 
 /// How many settings each menu page has, in the order of `menu_ui::PAGES`.
-const PAGE_ROWS: [usize; menu_ui::PAGES.len()] = [5, 5, 8, world::WEATHER_ROWS, world::TIME_ROWS];
+const PAGE_ROWS: [usize; menu_ui::PAGES.len()] = [5, 5, 9, world::WEATHER_ROWS, world::TIME_ROWS];
 
 fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if camera.editing_value {
@@ -1022,6 +1031,7 @@ fn draw_settings_menu(camera: &CameraState) {
                 slider_ratio(value.path_delay, persist::DELAY_LIMITS.0, persist::DELAY_LIMITS.1),
             ),
             action("Smooth Start & Stop", if value.path_smooth { "On" } else { "Off" }.to_owned()),
+            action("Record Video", if value.path_record { "On" } else { "Off" }.to_owned()),
             action("Play Path (P)", ready.clone()),
             action("Export to CSV", ready),
         ]
@@ -1043,6 +1053,35 @@ fn draw_settings_menu(camera: &CameraState) {
             .then(|| core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("")),
     };
     menu_ui::draw(&menu, raw_mouse::window_aspect(), camera.menu_fade);
+}
+
+/// Records while the path is moving, with the menu fully gone.
+fn update_recording(camera: &mut CameraState) {
+    let Some(elapsed) = camera.playing else {
+        recorder::stop();
+        return;
+    };
+    let value = saved();
+    if !value.path_record || camera.recording_started || elapsed < value.path_delay || camera.menu_fade > 0.0 {
+        return;
+    }
+    camera.recording_started = true;
+    if let Err(reason) = recorder::start(raw_mouse::game_window()) {
+        vicehook::notify(&format!("SCARLETT: {reason}"));
+    }
+}
+
+/// Says where a video went, or why there isn't one. Runs every tick, since a
+/// file can finish saving after freecam has been turned off.
+fn report_recording() {
+    match recorder::take_result() {
+        Some(Ok(file)) => vicehook::notify(&format!("SCARLETT: Video saved to {}", file.display())),
+        Some(Err(reason)) => {
+            vicehook::log(&format!("SCARLETT: Recording failed: {reason}"));
+            vicehook::notify(&format!("SCARLETT: Recording failed: {reason}"));
+        }
+        None => {}
+    }
 }
 
 /// Manual flight: applies this tick's input to the camera.
@@ -1210,6 +1249,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         Some(elapsed) => play(camera, elapsed, delta_seconds),
         None => fly(camera, mouse, delta_seconds),
     }
+    update_recording(camera);
 
     let position = camera.pose.position;
     let velocity = if delta_seconds > 0.0 {
@@ -1245,6 +1285,7 @@ fn run_camera_loop() {
         previous_frame = now;
 
         update_release(delta_seconds);
+        report_recording();
         update_freecam(&mut lock_state(), delta_seconds);
         vicehook::wait(0);
     }
@@ -1266,6 +1307,8 @@ unsafe extern "C" fn on_unload() {
     cleanup(&mut lock_state());
     release_now();
     world::release();
+    // The recorder thread must be gone before the plugin is.
+    recorder::shutdown();
     vicehook::log("SCARLETT: Camera restored before plugin reload");
 }
 

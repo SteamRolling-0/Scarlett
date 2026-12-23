@@ -82,6 +82,7 @@ mod tests {
             path_duration: 10.0,
             path_delay: 3.0,
             path_smooth: false,
+            path_record: false,
         }
     }
 

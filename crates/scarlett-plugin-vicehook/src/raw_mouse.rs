@@ -63,11 +63,11 @@ struct RawInput {
 }
 
 #[repr(C)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+pub(crate) struct Rect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
 }
 
 type WindowProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
@@ -130,6 +130,11 @@ pub fn take() -> (i32, i32) {
 }
 
 /// The game window's width divided by its height; 16:9 if it can't be read.
+/// The game's window, or null before freecam has found it.
+pub fn game_window() -> *mut c_void {
+    GAME_WINDOW.load(Ordering::Acquire)
+}
+
 pub fn window_aspect() -> f32 {
     let window = GAME_WINDOW.load(Ordering::Acquire);
     let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
