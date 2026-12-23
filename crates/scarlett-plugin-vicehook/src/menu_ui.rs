@@ -20,9 +20,12 @@ const ROW_HEIGHT: f32 = 0.098;
 const ROW_GAP: f32 = 0.012;
 const ACTION_HEIGHT: f32 = 0.056;
 const HINT_ROW: f32 = 0.036;
-pub const PAGES: [&str; 5] = ["Camera", "Tools", "Path", "Weather", "Time"];
+pub const PAGES: [&str; 5] = ["Camera", "Tools", "Path", "Visuals", "World"];
+/// Pages where Backspace resets a setting.
+const CAMERA_PAGE: usize = 0;
+const VISUALS_PAGE: usize = 3;
 /// Where each tab starts, chosen so the gaps between the names look even.
-const TAB_OFFSETS: [f32; PAGES.len()] = [0.0, 0.078, 0.138, 0.192, 0.276];
+const TAB_OFFSETS: [f32; PAGES.len()] = [0.0, 0.078, 0.138, 0.192, 0.266];
 
 const TEXT: u32 = 0xF4F7F9FF;
 const MUTED: u32 = 0x8D99A8FF;
@@ -84,6 +87,8 @@ pub struct Menu<'a> {
     /// An index into `PAGES`.
     pub page: usize,
     pub selected: usize,
+    /// (selected row, row count), counting from 1, when the list scrolls.
+    pub position: Option<(usize, usize)>,
     /// The text typed so far, while entering an exact value.
     pub typing: Option<&'a str>,
 }
@@ -150,8 +155,9 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     let card_height = |row: &Row| if row.slider { ROW_HEIGHT } else { ACTION_HEIGHT };
     let cards: f32 = menu.rows.iter().map(|row| card_height(row) + ROW_GAP).sum();
     let footer = y + ROWS_TOP + cards + 0.008;
-    // The Camera page has a third line of hints.
-    let extra = if menu.page == 0 && menu.typing.is_none() { HINT_ROW } else { 0.0 };
+    // Pages that can reset a setting have a third line of hints.
+    let resets = menu.page == CAMERA_PAGE || menu.page == VISUALS_PAGE;
+    let extra = if resets && menu.typing.is_none() { HINT_ROW } else { 0.0 };
     let height = footer + FOOTER_SPACE + extra - y;
 
     // A soft shadow from a few faint, growing layers.
@@ -235,9 +241,15 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
             canvas.hint(left, footer + 0.004, 0.040, "↑ ↓", "Select");
             canvas.hint(second, footer + 0.004, 0.040, "← →", "Adjust");
             canvas.hint(left, lower, 0.040, "Tab", "Page");
-            if menu.page == 0 {
+            if menu.page == CAMERA_PAGE {
                 canvas.hint(second, lower, 0.040, "T", "Type");
+            }
+            if resets {
                 canvas.hint(left, lower + HINT_ROW, 0.052, "Bksp", "Reset");
+            }
+            if let Some((row, count)) = menu.position {
+                let text = format!("{row} of {count}");
+                canvas.text(&text, right, lower + HINT_ROW + 0.005, 0.015, MUTED, Align::Right, Weight::Regular);
             }
         }
     }
@@ -325,6 +337,7 @@ mod tests {
             ],
             page: 0,
             selected: 0,
+            position: None,
             typing,
         }
     }

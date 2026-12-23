@@ -13,11 +13,11 @@ The first test is deliberately on-foot only. Exit any vehicle before toggling fr
 | Num Delete | Enable or disable freecam |
 | P | Play or stop the camera path |
 | Num Enter | Stop the camera path; otherwise open or close the SCARLETT camera settings menu (while freecam is active) |
-| Menu: Tab | Switch between the Camera, Tools, Path, Weather and Time pages |
+| Menu: Tab | Switch between the Camera, Tools, Path, Visuals and World pages |
 | Menu: Up / Down | Move to the setting above or below |
 | Menu: Left / Right | Adjust the selected slider; hold to keep going |
 | Menu: T, number keys, Enter, Escape | Type an exact value, apply it or cancel (roll also accepts a minus sign) |
-| Menu: Backspace | Reset the selected Camera setting |
+| Menu: Backspace | Reset the selected Camera or Visuals setting |
 | Mouse movement / right stick | Look / rotate the detached camera |
 | R | Remove roll (tilt); keeps the view direction |
 | W / S | Forward / backward along the camera's viewing direction, including pitch |
@@ -93,3 +93,10 @@ The Tools page saves and returns to five camera spots, hides the character until
 On the Path page, fly to a view and run **Add Point** (Right), up to 20 times. **Play Path** or **P** closes the menu, waits on the first point for the start delay, then glides through the points over the chosen duration. P or Num Enter stops it. The path is saved with the other settings.
 
 **Export to CSV** writes `%APPDATA%\Scarlett\camera_path.csv` at 30 rows per second: position in game coordinates (Z up), pitch, roll and yaw in degrees, and field of view. With **Video** set to a size and frame rate, playing the path also saves `%USERPROFILE%\Videos\Scarlett\scarlett_<date>_<time>.mp4` (H.264, no sound), from the end of the start delay until the path finishes or is stopped. While recording, the game and camera run at quarter speed and the video is timed to play at normal speed, so a 10-second path takes 40 seconds. A size above the monitor's resolution is stretched and adds no detail. It copies the whole monitor the game is on, so use borderless mode and keep the game in front; anything drawn over it, such as other overlays, is recorded too. Closing the game mid-recording leaves an unplayable file. Playback has not yet been confirmed in game.
+
+## Visuals
+
+Effects apply while freecam is on and the game's own look returns when it is turned off. **Frame** (crop bars), **Grid** and **Colour Wash** are drawn by Scarlett; the grid is hidden while a path plays. The sliders (exposure, saturation, bloom, temperature, tint, vignette, film grain, chromatic aberration, motion blur) hold single time-cycle values through ViceHook. Only those whose name the game accepts are listed, and `ViceHook.log` records which. ViceHook's own test shows exposure changing the picture; the others have not been confirmed in game.
+
+Weather and time are now both on the **World** page.
+

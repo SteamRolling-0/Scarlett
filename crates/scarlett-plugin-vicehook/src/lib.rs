@@ -8,6 +8,7 @@ mod playback;
 mod raw_mouse;
 mod recorder;
 mod tools;
+mod visuals;
 mod world;
 
 use scarlett_camera::{smooth_toward, translate_local, MoveInput};
@@ -81,7 +82,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 36";
+const BUILD: &str = "build 37";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -133,7 +134,10 @@ const MAX_FOV_DEGREES: f32 = 115.0;
 const PAGE_CAMERA: usize = 0;
 const PAGE_TOOLS: usize = 1;
 const PAGE_PATH: usize = 2;
-const PAGE_WEATHER: usize = 3;
+const PAGE_VISUALS: usize = 3;
+const PAGE_WORLD: usize = 4;
+/// Visual settings shown at once; the list scrolls.
+const VISIBLE_VISUALS: usize = 6;
 // Settings on the Path page.
 const ROW_ADD_POINT: usize = 0;
 const ROW_REMOVE_POINT: usize = 1;
@@ -365,6 +369,7 @@ fn cleanup(state: &mut Option<CameraState>) {
     let Some(mut camera) = state.take() else {
         return;
     };
+    visuals::suspend();
     restore_speed(&mut camera);
     clear_hd_area(&mut camera);
 
@@ -516,6 +521,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     });
 
     raw_mouse::set_capture_active(true);
+    visuals::resume();
     // A P pressed before freecam was on must not start the path now.
     let _ = vicehook::key_pressed(VK_P);
     set_player_control_enabled(false);
@@ -850,8 +856,20 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
     true
 }
 
-/// How many settings each menu page has, in the order of `menu_ui::PAGES`.
-const PAGE_ROWS: [usize; menu_ui::PAGES.len()] = [5, 5, 9, world::WEATHER_ROWS, world::TIME_ROWS];
+/// How many settings a menu page has.
+fn page_rows(page: usize) -> usize {
+    match page {
+        PAGE_CAMERA | PAGE_TOOLS => 5,
+        PAGE_PATH => 9,
+        PAGE_VISUALS => visuals::row_count(),
+        _ => world::WEATHER_ROWS + world::TIME_ROWS,
+    }
+}
+
+/// The first row shown when only `visible` of `count` fit.
+fn first_visible(selected: usize, count: usize, visible: usize) -> usize {
+    selected.saturating_sub(visible / 2).min(count.saturating_sub(visible))
+}
 
 fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if camera.editing_value {
@@ -914,6 +932,9 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if reset && camera.menu_page == PAGE_CAMERA {
         reset_selected_setting(camera);
     }
+    if reset && camera.menu_page == PAGE_VISUALS {
+        visuals::reset(camera.selected_setting);
+    }
     // Only the camera's numbers can be typed.
     if vicehook::key_pressed(VK_T) && camera.menu_page == PAGE_CAMERA {
         camera.editing_value = true;
@@ -922,7 +943,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         return;
     }
 
-    let rows = PAGE_ROWS[camera.menu_page];
+    let rows = page_rows(camera.menu_page);
     if vicehook::key_pressed(VK_UP) {
         camera.selected_setting = next_setting(camera.selected_setting, true, rows);
     }
@@ -939,8 +960,11 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     );
     let direction = f32::from(i8::from(increase) - i8::from(decrease));
     // Step through long lists slowly enough to see each choice.
-    let is_list = (camera.menu_page == PAGE_WEATHER || camera.menu_page == PAGE_TOOLS)
-        && camera.selected_setting == 0;
+    let is_list = match camera.menu_page {
+        PAGE_WORLD | PAGE_TOOLS => camera.selected_setting == 0,
+        PAGE_VISUALS => visuals::is_list(camera.selected_setting),
+        _ => false,
+    };
     if is_list {
         if increase {
             camera.repeat_right = camera.repeat_right.max(WEATHER_REPEAT_SECONDS);
@@ -954,8 +978,11 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
             PAGE_CAMERA => adjust_selected_setting(camera, direction),
             PAGE_TOOLS => use_tool(camera, direction as i32, fresh_right),
             PAGE_PATH => use_path(camera, direction as i32, fresh_right),
-            PAGE_WEATHER => world::adjust_weather(camera.selected_setting, direction as i32),
-            _ => world::adjust_time(camera.selected_setting, direction as i32),
+            PAGE_VISUALS => visuals::adjust(camera.selected_setting, direction as i32, fresh_right),
+            _ => match camera.selected_setting.checked_sub(world::WEATHER_ROWS) {
+                None => world::adjust_weather(camera.selected_setting, direction as i32),
+                Some(row) => world::adjust_time(row, direction as i32),
+            },
         }
     }
 }
@@ -1070,17 +1097,35 @@ fn draw_settings_menu(camera: &CameraState) {
         ]
     };
     let shown = |(label, value, ratio)| menu_ui::Row { label, value, ratio, custom: false, slider: true };
-    let rows = match camera.menu_page {
+    let visual_row = |(label, value, ratio): visuals::Shown| menu_ui::Row {
+        label,
+        value,
+        ratio: ratio.unwrap_or(0.0),
+        custom: false,
+        slider: ratio.is_some(),
+    };
+    let mut rows: Vec<menu_ui::Row> = match camera.menu_page {
         PAGE_CAMERA => camera_rows().into(),
         PAGE_TOOLS => tool_rows().into(),
         PAGE_PATH => path_rows().into(),
-        PAGE_WEATHER => world::weather_rows().map(shown).into(),
-        _ => world::time_rows().map(shown).into(),
+        PAGE_VISUALS => visuals::rows().into_iter().map(visual_row).collect(),
+        _ => world::weather_rows().into_iter().chain(world::time_rows()).map(shown).collect(),
     };
+    // Long lists scroll to keep the selected row in view.
+    let mut selected = camera.selected_setting;
+    let mut position = None;
+    if camera.menu_page == PAGE_VISUALS {
+        let count = rows.len();
+        let first = first_visible(selected, count, VISIBLE_VISUALS);
+        position = Some((selected + 1, count));
+        selected -= first;
+        rows = rows.into_iter().skip(first).take(VISIBLE_VISUALS).collect();
+    }
     let menu = menu_ui::Menu {
         rows,
         page: camera.menu_page,
-        selected: camera.selected_setting,
+        selected,
+        position,
         typing: camera
             .editing_value
             .then(|| core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("")),
@@ -1303,6 +1348,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if camera.menu_open {
         update_settings_menu(camera, delta_seconds);
     }
+    // Under the menu, so the menu stays readable.
+    visuals::draw(raw_mouse::window_aspect(), camera.playing.is_some());
     // Drawn while open and while fading out. The camera stays under control.
     if camera.menu_fade > 0.0 {
         draw_settings_menu(camera);
@@ -1474,6 +1521,13 @@ mod tests {
         assert_eq!(MAX_BOOST_MULTIPLIER, 10.0);
         assert_eq!(slider_ratio(200.0, MIN_MOVE_SPEED, MAX_MOVE_SPEED), 1.0);
         assert_eq!(slider_ratio(8.0, MIN_LOOK_SENSITIVITY, MAX_LOOK_SENSITIVITY), 1.0);
+    }
+    #[test]
+    fn long_lists_scroll_with_the_selection() {
+        assert_eq!(first_visible(0, 13, 6), 0);
+        assert_eq!(first_visible(7, 13, 6), 4);
+        assert_eq!(first_visible(12, 13, 6), 7);
+        assert_eq!(first_visible(2, 4, 6), 0);
     }
     #[test]
     fn up_and_down_select_in_opposite_directions() {
