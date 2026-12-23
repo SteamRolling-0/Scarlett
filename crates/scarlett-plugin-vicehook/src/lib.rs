@@ -73,7 +73,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 28";
+const BUILD: &str = "build 29";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -574,6 +574,9 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
     true
 }
 
+/// How many settings each menu page has, in the order of `menu_ui::PAGES`.
+const PAGE_ROWS: [usize; menu_ui::PAGES.len()] = [3, world::WEATHER_ROWS, world::TIME_ROWS];
+
 fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if camera.editing_value {
         // Navigation keys are ignored in text-entry mode; consume their press
@@ -631,7 +634,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         return;
     }
 
-    let rows = if camera.menu_page == 1 { 2 } else { 3 };
+    let rows = PAGE_ROWS[camera.menu_page];
     if vicehook::key_pressed(VK_UP) {
         camera.selected_setting = next_setting(camera.selected_setting, true, rows);
     }
@@ -676,21 +679,21 @@ fn draw_settings_menu(camera: &CameraState) {
     let camera_rows = || {
         [
             row(
-                "Look sensitivity",
+                "Look Sensitivity",
                 format!("{:.2}×", camera.look_sensitivity),
                 camera.look_sensitivity,
                 MIN_LOOK_SENSITIVITY,
                 MAX_LOOK_SENSITIVITY,
             ),
             row(
-                "Movement speed",
+                "Movement Speed",
                 format!("{:.1} m/s", camera.move_speed),
                 camera.move_speed,
                 MIN_MOVE_SPEED,
                 MAX_MOVE_SPEED,
             ),
             row(
-                "Shift boost",
+                "Shift Boost",
                 format!("{:.2}×", camera.boost_multiplier),
                 camera.boost_multiplier,
                 MIN_BOOST_MULTIPLIER,

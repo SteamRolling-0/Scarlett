@@ -9,7 +9,7 @@ use vicehook::natives::{CLOCK, MISC};
 const WEATHERS: [(&str, &str); 33] = [
     ("Sunny", "AM_Sunny"),
     ("Clear", "AM_Clear"),
-    ("Clear, cool", "AM_Clear_cool"),
+    ("Clear, Cool", "AM_Clear_cool"),
     ("High Pressure", "AM_HighPressure"),
     ("High Pressure, Cool", "AM_HighPressure_cool"),
     ("Scattered Clouds", "AM_Scattered_Clouds"),
@@ -70,7 +70,10 @@ fn switch(label: &'static str, on: bool) -> Shown {
     (label, if on { "On" } else { "Off" }.to_owned(), if on { 1.0 } else { 0.0 })
 }
 
-pub fn weather_rows() -> [Shown; 2] {
+pub const WEATHER_ROWS: usize = 2;
+pub const TIME_ROWS: usize = 3;
+
+pub fn weather_rows() -> [Shown; WEATHER_ROWS] {
     let state = *world();
     let weather = state.weather.checked_sub(1).map_or("Game Default", |index| WEATHERS[index].0);
     [
@@ -79,11 +82,11 @@ pub fn weather_rows() -> [Shown; 2] {
     ]
 }
 
-pub fn time_rows() -> [Shown; 3] {
+pub fn time_rows() -> [Shown; TIME_ROWS] {
     let frozen = world().clock_frozen;
     let minutes = now_minutes();
     [
-        ("Time of day", format_time(minutes), minutes as f32 / (DAY_MINUTES - 1) as f32),
+        ("Time of Day", format_time(minutes), minutes as f32 / (DAY_MINUTES - 1) as f32),
         ("Minute", format!("{:02}", minutes % 60), (minutes % 60) as f32 / 59.0),
         switch("Freeze Time", frozen),
     ]

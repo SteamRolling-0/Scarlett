@@ -11,11 +11,11 @@ const MARGIN: f32 = 0.035;
 /// Overall size of the panel; the layout below is drawn at 1.0.
 const SCALE: f32 = 0.82;
 const FADE_SECONDS: f32 = 0.18;
-const WIDTH: f32 = 0.430;
+const WIDTH: f32 = 0.355;
 /// Where the first setting card starts, and the space below the key hints.
 const ROWS_TOP: f32 = 0.100;
-const FOOTER_SPACE: f32 = 0.062;
-const PADDING: f32 = 0.028;
+const FOOTER_SPACE: f32 = 0.092;
+const PADDING: f32 = 0.022;
 const ROW_HEIGHT: f32 = 0.098;
 const ROW_GAP: f32 = 0.012;
 pub const PAGES: [&str; 3] = ["Camera", "Weather", "Time"];
@@ -155,7 +155,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     // Header.
     canvas.text("SCARLETT", left, y + 0.027, 0.026, TEXT, Align::Left, Weight::Semibold);
     for (page, name) in PAGES.into_iter().enumerate() {
-        let tab_x = left + page as f32 * 0.085;
+        let tab_x = left + page as f32 * 0.090;
         let active = page == menu.page;
         if active {
             canvas.fill(tab_x, y + 0.085, 0.052, 0.003, ACCENT, 0.0015);
@@ -163,9 +163,9 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         canvas.text(name, tab_x, y + 0.062, 0.016, if active { TEXT } else { MUTED }, Align::Left, Weight::Semibold);
     }
 
-    let pill = 0.132;
-    canvas.fill(right - pill, y + 0.032, pill, 0.030, 0xFF2B1C2E, 0.015);
-    canvas.text("Num Enter: Close", right - pill / 2.0, y + 0.0385, 0.0135, 0xFF7A6EFF, Align::Centre, Weight::Semibold);
+    let pill = 0.124;
+    canvas.fill(right - pill, y + 0.025, pill, 0.030, 0xFF2B1C2E, 0.015);
+    canvas.text("Num Enter: Close", right - pill / 2.0, y + 0.0315, 0.013, 0xFF7A6EFF, Align::Centre, Weight::Semibold);
 
     // One card per setting.
     for (index, row) in menu.rows.iter().enumerate() {
@@ -183,7 +183,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         let track = text_right - text_left;
         let value_colour = if row.custom { WARNING } else { TEXT };
         canvas.text(row.label, text_left, top + 0.019, 0.0175, if selected { TEXT } else { MUTED }, Align::Left, Weight::Regular);
-        canvas.text(&row.value, text_right, top + 0.014, 0.024, value_colour, Align::Right, Weight::Semibold);
+        canvas.text(&row.value, text_right, top + 0.016, 0.020, value_colour, Align::Right, Weight::Semibold);
 
         let ratio = row.ratio.clamp(0.0, 1.0);
         let track_y = top + 0.068;
@@ -206,17 +206,21 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     // Footer: key hints, or the value being typed.
     match menu.typing {
         Some(typed) => {
-            canvas.fill(left, footer - 0.004, inner, 0.044, 0x00000050, 0.014);
-            canvas.outline(left, footer - 0.004, inner, 0.044, 0xFF2B1CB0, 0.014);
-            canvas.text(&format!("{typed}|"), left + 0.016, footer + 0.006, 0.021, TEXT, Align::Left, Weight::Semibold);
-            canvas.text("Enter: Apply   Esc: Cancel", right - 0.014, footer + 0.010, 0.0145, MUTED, Align::Right, Weight::Regular);
+            canvas.fill(left, footer - 0.002, inner, 0.042, 0x00000050, 0.014);
+            canvas.outline(left, footer - 0.002, inner, 0.042, 0xFF2B1CB0, 0.014);
+            canvas.text(&format!("{typed}|"), left + 0.016, footer + 0.008, 0.021, TEXT, Align::Left, Weight::Semibold);
+            let centre = left + inner / 2.0;
+            canvas.text("Enter: Apply   Esc: Cancel", centre, footer + 0.052, 0.0145, MUTED, Align::Centre, Weight::Regular);
         }
         None => {
-            canvas.hint(left, footer + 0.004, 0.036, "Tab", "Page");
-            canvas.hint(left + 0.093, footer + 0.004, 0.040, "↑ ↓", "Select");
-            canvas.hint(left + 0.196, footer + 0.004, 0.040, "← →", "Adjust");
+            // Two columns of hints, so they fit a narrow panel.
+            let second = left + inner / 2.0 + 0.012;
+            let lower = footer + 0.040;
+            canvas.hint(left, footer + 0.004, 0.040, "↑ ↓", "Select");
+            canvas.hint(second, footer + 0.004, 0.040, "← →", "Adjust");
+            canvas.hint(left, lower, 0.040, "Tab", "Page");
             if menu.page == 0 {
-                canvas.hint(left + 0.303, footer + 0.004, 0.026, "T", "Type");
+                canvas.hint(second, lower, 0.040, "T", "Type");
             }
         }
     }
