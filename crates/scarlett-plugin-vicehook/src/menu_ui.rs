@@ -156,10 +156,10 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         }
         canvas.text(name, tab_x, y + 0.062, 0.016, if active { TEXT } else { MUTED }, Align::Left, Weight::Semibold);
     }
-    canvas.text("Tab  switch page", right, y + 0.066, 0.0135, MUTED, Align::Right, Weight::Regular);
+    canvas.text("Tab: Switch page", right, y + 0.066, 0.0135, MUTED, Align::Right, Weight::Regular);
     let pill = 0.132;
     canvas.fill(right - pill, y + 0.032, pill, 0.030, 0xFF2B1C2E, 0.015);
-    canvas.text("Num Enter  close", right - pill / 2.0, y + 0.0385, 0.0135, 0xFF7A6EFF, Align::Centre, Weight::Semibold);
+    canvas.text("Num Enter: Close", right - pill / 2.0, y + 0.0385, 0.0135, 0xFF7A6EFF, Align::Centre, Weight::Semibold);
 
     // One card per setting.
     for (index, row) in menu.rows.iter().enumerate() {
@@ -204,7 +204,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
             canvas.fill(left, footer - 0.004, inner, 0.044, 0x00000050, 0.014);
             canvas.outline(left, footer - 0.004, inner, 0.044, 0xFF2B1CB0, 0.014);
             canvas.text(&format!("{typed}|"), left + 0.016, footer + 0.006, 0.021, TEXT, Align::Left, Weight::Semibold);
-            canvas.text("Enter apply   Esc cancel", right - 0.014, footer + 0.010, 0.0145, MUTED, Align::Right, Weight::Regular);
+            canvas.text("Enter: Apply   Esc: Cancel", right - 0.014, footer + 0.010, 0.0145, MUTED, Align::Right, Weight::Regular);
         }
         None => {
             canvas.hint(left, footer + 0.004, 0.044, "↑ ↓", "Select");
@@ -292,9 +292,9 @@ mod tests {
         let row = |label, value: &str, ratio| Row { label, value: value.into(), ratio, custom: false };
         Menu {
             rows: [
-                row("Look sensitivity", "1.00x", 0.17),
-                row("Movement speed", "14.0 u/s", 0.12),
-                row("Shift boost", "3.00x", 0.22),
+                row("Look Sensitivity", "1.00x", 0.17),
+                row("Movement Speed", "14.0 u/s", 0.12),
+                row("Shift Boost", "3.00x", 0.22),
             ],
             page: 0,
             selected: 0,

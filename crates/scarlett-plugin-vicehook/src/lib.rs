@@ -343,17 +343,17 @@ fn release_now() {
 
 fn enable_freecam(state: &mut Option<CameraState>) {
     if !CAM::IS_GAMEPLAY_CAM_RENDERING() {
-        vicehook::notify("SCARLETT: gameplay camera is not available");
+        vicehook::notify("SCARLETT: Gameplay camera is not available");
         return;
     }
 
     let player = PLAYER::PLAYER_PED_ID();
     if !player.valid() || !ENTITY::DOES_ENTITY_EXIST(player) {
-        vicehook::notify("SCARLETT: player is not available");
+        vicehook::notify("SCARLETT: Player is not available");
         return;
     }
     if PED::IS_PED_IN_ANY_VEHICLE(player, false, false, false) {
-        vicehook::notify("SCARLETT: exit your vehicle before enabling freecam");
+        vicehook::notify("SCARLETT: Exit your vehicle before enabling freecam");
         return;
     }
 
@@ -362,7 +362,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     let rotation_radians = CAM::GET_GAMEPLAY_CAM_ROT(ROT_ORDER_YXZ);
     let fov_degrees = CAM::GET_GAMEPLAY_CAM_FOV();
     if !fov_degrees.is_finite() || !(1.0..=179.0).contains(&fov_degrees) {
-        vicehook::notify("SCARLETT: invalid gameplay camera FOV");
+        vicehook::notify("SCARLETT: Invalid gameplay camera FOV");
         return;
     }
 
@@ -375,7 +375,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         ROT_ORDER_YXZ,
     );
     if camera <= 0 || !CAM::DOES_CAM_EXIST(camera) {
-        vicehook::notify("SCARLETT: scripted camera creation failed");
+        vicehook::notify("SCARLETT: Scripted camera creation failed");
         return;
     }
 
@@ -387,8 +387,8 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     };
 
     if !raw_mouse::start() {
-        vicehook::log("SCARLETT: could not attach to the game's Raw Input window procedure");
-        vicehook::notify("SCARLETT: mouse capture unavailable; use the arrow keys");
+        vicehook::log("SCARLETT: Could not attach to the game's Raw Input window procedure");
+        vicehook::notify("SCARLETT: Mouse capture unavailable; use the arrow keys");
     }
 
     CAM::SET_CAM_ACTIVE(camera, true);
@@ -432,7 +432,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     // window in which the equipped weapon or player controls can react.
     block_game_controls(false);
 
-    vicehook::log("SCARLETT: detached camera enabled");
+    vicehook::log("SCARLETT: Detached camera enabled");
 }
 
 fn block_game_controls(menu_open: bool) {
@@ -562,7 +562,7 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
         return false;
     };
     if set_selected_setting_value(camera, value) != value {
-        vicehook::notify("SCARLETT: value limited to the allowed range");
+        vicehook::notify("SCARLETT: Value limited to the allowed range");
     }
     camera.enter_guard = ENTER_GUARD_SECONDS;
     camera.editing_value = false;
@@ -604,7 +604,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
             append_edit_char(camera, b'.');
         }
         if vicehook::key_pressed(VK_RETURN) && !commit_typed_value(camera) {
-            vicehook::notify("SCARLETT: enter a number above 0");
+            vicehook::notify("SCARLETT: Enter a number above 0");
         }
         return;
     }
@@ -719,7 +719,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         || !ENTITY::DOES_ENTITY_EXIST(snapshot.player)
     {
         cleanup(state);
-        vicehook::notify("SCARLETT: camera or player was lost; restored");
+        vicehook::notify("SCARLETT: Camera or player was lost; restored");
         return;
     }
 
@@ -735,7 +735,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
     if toggle_off {
         cleanup(state);
-        vicehook::notify("SCARLETT freecam disabled");
+        vicehook::notify("SCARLETT: Freecam disabled");
         return;
     }
 
@@ -863,7 +863,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
 fn run_camera_loop() {
     vicehook::log("SCARLETT: Rust freecam adapter loaded");
-    vicehook::notify(&format!("SCARLETT {BUILD} ready — press Num Delete for freecam"));
+    vicehook::notify(&format!("SCARLETT {BUILD} Ready - press Num Delete for freecam"));
 
     let mut previous_frame = Instant::now();
     loop {
@@ -884,7 +884,7 @@ fn main() {
     if std::panic::catch_unwind(run_camera_loop).is_err() {
         cleanup(&mut lock_state());
         release_now();
-        vicehook::log("SCARLETT: freecam loop panicked; camera restored");
+        vicehook::log("SCARLETT: Freecam loop panicked; camera restored");
     }
 }
 
@@ -896,7 +896,7 @@ unsafe extern "C" fn on_unload() {
     cleanup(&mut lock_state());
     release_now();
     world::release_clock();
-    vicehook::log("SCARLETT: camera restored before plugin reload");
+    vicehook::log("SCARLETT: Camera restored before plugin reload");
 }
 
 /// # Safety

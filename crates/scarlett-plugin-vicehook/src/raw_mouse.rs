@@ -165,7 +165,7 @@ pub fn start() -> bool {
             || GetWindowThreadProcessId(game_window, &mut game_pid) == 0
             || game_pid != GetCurrentProcessId()
         {
-            vicehook::log("SCARLETT: could not find GTA VI sgaWindowClass in this process");
+            vicehook::log("SCARLETT: Could not find GTA VI sgaWindowClass in this process");
             return false;
         }
 
