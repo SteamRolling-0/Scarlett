@@ -1,175 +1,71 @@
-//! The menu's Visuals page: photo-mode style effects, applied while freecam is on.
+//! The menu's Visuals page: photo-style framing and looks, drawn by Scarlett
+//! over the picture while freecam is on.
 //!
-//! Framing, grid and tint are drawn by Scarlett itself. The rest change single
-//! values of the game's time cycle through ViceHook. Which names a game build
-//! accepts is checked at run time, and only those effects are listed.
+//! They are layers on the overlay, not changes to the game's rendering. The
+//! game runs plugin code on only some frames, so anything that has to be renewed
+//! every frame flickers; an overlay stays up until it is drawn again.
 
 use std::sync::{Mutex, MutexGuard};
 use vicehook::sys;
 
-/// One game value an effect changes. The first name the game accepts is used.
-struct Variable {
-    names: &'static [&'static str],
-    /// How far one step moves it; negative moves it the other way.
-    step: f32,
-}
-
-struct Effect {
+/// A look with a slider.
+struct Slider {
     label: &'static str,
-    variables: &'static [Variable],
     minimum: i32,
     maximum: i32,
-    /// The value is never taken below this.
-    floor: f32,
 }
 
-const fn one(names: &'static [&'static str], step: f32) -> Variable {
-    Variable { names, step }
-}
-
-const NO_FLOOR: f32 = f32::MIN;
-const EFFECTS: [Effect; 9] = [
-    Effect { label: "Exposure", variables: &[one(&["postfx_exposure"], 0.25)], minimum: -12, maximum: 12, floor: NO_FLOOR },
-    Effect { label: "Saturation", variables: &[one(&["postfx_desaturation"], 0.1)], minimum: -10, maximum: 10, floor: 0.0 },
-    Effect { label: "Bloom", variables: &[one(&["postfx_intensity_bloom"], 0.5)], minimum: -5, maximum: 10, floor: 0.0 },
-    Effect {
-        label: "Temperature",
-        variables: &[one(&["postfx_correct_col_r"], 0.03), one(&["postfx_correct_col_b"], -0.03)],
-        minimum: -10,
-        maximum: 10,
-        floor: 0.0,
-    },
-    Effect { label: "Tint", variables: &[one(&["postfx_correct_col_g"], 0.03)], minimum: -10, maximum: 10, floor: 0.0 },
-    Effect {
-        label: "Vignette",
-        variables: &[one(&["postfx_vignette_intensity", "postfx_vignetting_intensity"], 0.1)],
-        minimum: -10,
-        maximum: 10,
-        floor: 0.0,
-    },
-    Effect { label: "Film Grain", variables: &[one(&["postfx_noise"], 0.1)], minimum: -10, maximum: 10, floor: 0.0 },
-    Effect {
-        label: "Chromatic Aberration",
-        variables: &[one(&["chrom_aberration_coeff", "postfx_chrom_aberration_coeff"], 0.05)],
-        minimum: -10,
-        maximum: 10,
-        floor: NO_FLOOR,
-    },
-    Effect {
-        label: "Motion Blur",
-        variables: &[one(&["postfx_motionblurlength", "postfx_motion_blur_length"], 0.1)],
-        minimum: -10,
-        maximum: 10,
-        floor: 0.0,
-    },
+const SLIDERS: [Slider; 4] = [
+    Slider { label: "Exposure", minimum: -10, maximum: 10 },
+    Slider { label: "Temperature", minimum: -10, maximum: 10 },
+    Slider { label: "Tint", minimum: -10, maximum: 10 },
+    Slider { label: "Vignette", minimum: 0, maximum: 10 },
 ];
-const MAX_VARIABLES: usize = 2;
+const EXPOSURE: usize = 0;
+const TEMPERATURE: usize = 1;
+const TINT: usize = 2;
+const VIGNETTE: usize = 3;
 
 /// Frame shapes, as width divided by height.
 const FRAMES: [(&str, f32); 6] =
     [("2.39:1", 2.39), ("2:1", 2.0), ("1.85:1", 1.85), ("4:3", 4.0 / 3.0), ("1:1", 1.0), ("9:16", 9.0 / 16.0)];
 const GRIDS: [&str; 2] = ["Thirds", "Centre"];
 /// (name, colour laid over the picture as 0xRRGGBBAA)
-const TINTS: [(&str, u32); 5] =
-    [("Warm", 0xFF8A_2A24), ("Cool", 0x2A7C_FF24), ("Sepia", 0x7A4A_1848), ("Night", 0x0818_4868), ("Rose", 0xFF3A_6E22)];
+const WASHES: [(&str, u32); 3] = [("Sepia", 0x7A4A_1848), ("Night", 0x0818_4868), ("Rose", 0xFF3A_6E22)];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
     Frame,
     Grid,
-    Tint,
-    Effect(usize),
+    Wash,
+    Slider(usize),
     ResetAll,
 }
+
+const ITEMS: [Item; 8] = [
+    Item::Frame,
+    Item::Grid,
+    Item::Wash,
+    Item::Slider(EXPOSURE),
+    Item::Slider(TEMPERATURE),
+    Item::Slider(TINT),
+    Item::Slider(VIGNETTE),
+    Item::ResetAll,
+];
 
 #[derive(Clone, Copy)]
 struct State {
     frame: usize,
     grid: usize,
-    tint: usize,
-    steps: [i32; EFFECTS.len()],
-    /// The game's own values from before each effect was first changed.
-    bases: [[f32; MAX_VARIABLES]; EFFECTS.len()],
-    /// The game's variables for each effect it accepts; empty until looked up.
-    found: Option<[Option<[u32; MAX_VARIABLES]>; EFFECTS.len()]>,
+    wash: usize,
+    steps: [i32; SLIDERS.len()],
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    frame: 0,
-    grid: 0,
-    tint: 0,
-    steps: [0; EFFECTS.len()],
-    bases: [[0.0; MAX_VARIABLES]; EFFECTS.len()],
-    found: None,
-});
+const OFF: State = State { frame: 0, grid: 0, wash: 0, steps: [0; SLIDERS.len()] };
+static STATE: Mutex<State> = Mutex::new(OFF);
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn read(variable: u32) -> Option<f32> {
-    let mut value = 0.0;
-    (unsafe { sys::timecycleVarGet(variable, &mut value) } != 0 && value.is_finite()).then_some(value)
-}
-
-/// Asks the game, once, which effects it has.
-fn look_up(state: &mut State) -> [Option<[u32; MAX_VARIABLES]>; EFFECTS.len()] {
-    if let Some(found) = state.found {
-        return found;
-    }
-    let found: [_; EFFECTS.len()] = std::array::from_fn(|effect| {
-        let mut hashes = [0; MAX_VARIABLES];
-        for (slot, variable) in hashes.iter_mut().zip(EFFECTS[effect].variables) {
-            *slot = variable.names.iter().map(|name| crate::joaat(name)).find(|&hash| read(hash).is_some())?;
-        }
-        Some(hashes)
-    });
-    let names = |present: bool| {
-        let list: Vec<&str> =
-            (0..EFFECTS.len()).filter(|&i| found[i].is_some() == present).map(|i| EFFECTS[i].label).collect();
-        list.join(", ")
-    };
-    vicehook::log(&format!("SCARLETT: Visual effects found: {}; not found: {}", names(true), names(false)));
-    state.found = Some(found);
-    found
-}
-
-fn items(found: &[Option<[u32; MAX_VARIABLES]>]) -> Vec<Item> {
-    let effects = (0..found.len()).filter(|&i| found[i].is_some()).map(Item::Effect);
-    [Item::Frame, Item::Grid, Item::Tint].into_iter().chain(effects).chain([Item::ResetAll]).collect()
-}
-
-fn held(base: f32, steps: i32, step: f32, floor: f32) -> f32 {
-    (base + steps as f32 * step).max(floor.min(base))
-}
-
-/// Holds an effect at its chosen strength, or lets go of it at zero.
-fn apply_effect(state: &State, effect: usize, variables: [u32; MAX_VARIABLES]) {
-    let steps = state.steps[effect];
-    for (slot, variable) in EFFECTS[effect].variables.iter().enumerate() {
-        unsafe {
-            if steps == 0 {
-                sys::timecycleVarClear(variables[slot]);
-            } else {
-                let value = held(state.bases[effect][slot], steps, variable.step, EFFECTS[effect].floor);
-                sys::timecycleVarSet(variables[slot], value);
-            }
-        }
-    }
-}
-
-fn set_steps(state: &mut State, effect: usize, steps: i32) {
-    let Some(variables) = look_up(state)[effect] else {
-        return;
-    };
-    // Read the game's value before the first change hides it.
-    if state.steps[effect] == 0 && steps != 0 {
-        for (slot, &variable) in variables.iter().enumerate().take(EFFECTS[effect].variables.len()) {
-            state.bases[effect][slot] = read(variable).unwrap_or(0.0);
-        }
-    }
-    state.steps[effect] = steps;
-    apply_effect(state, effect, variables);
 }
 
 /// A row for the menu: (label, value, slider position or `None` for a list).
@@ -181,17 +77,16 @@ fn choice(label: &'static str, position: usize, name: impl FnOnce(usize) -> &'st
 }
 
 pub fn rows() -> Vec<Shown> {
-    let mut state = state();
-    let found = look_up(&mut state);
-    items(&found)
+    let state = *state();
+    ITEMS
         .into_iter()
         .map(|item| match item {
             Item::Frame => choice("Frame", state.frame, |i| FRAMES[i].0),
             Item::Grid => choice("Grid", state.grid, |i| GRIDS[i]),
-            Item::Tint => choice("Colour Wash", state.tint, |i| TINTS[i].0),
-            Item::Effect(effect) => {
-                let (steps, range) = (state.steps[effect], &EFFECTS[effect]);
-                let value = if steps == 0 { "Default".to_owned() } else { format!("{steps:+}") };
+            Item::Wash => choice("Colour Wash", state.wash, |i| WASHES[i].0),
+            Item::Slider(index) => {
+                let (steps, range) = (state.steps[index], &SLIDERS[index]);
+                let value = if steps == 0 { "Off".to_owned() } else { format!("{steps:+}") };
                 let ratio = (steps - range.minimum) as f32 / (range.maximum - range.minimum) as f32;
                 (range.label, value, Some(ratio))
             }
@@ -201,19 +96,12 @@ pub fn rows() -> Vec<Shown> {
 }
 
 pub fn row_count() -> usize {
-    let mut state = state();
-    let found = look_up(&mut state);
-    items(&found).len()
-}
-
-fn item(state: &mut State, row: usize) -> Option<Item> {
-    let found = look_up(state);
-    items(&found).get(row).copied()
+    ITEMS.len()
 }
 
 /// Whether a row is a short list, which should repeat slowly when held.
 pub fn is_list(row: usize) -> bool {
-    !matches!(item(&mut state(), row), Some(Item::Effect(_)))
+    !matches!(ITEMS.get(row), Some(Item::Slider(_)))
 }
 
 fn cycle(position: usize, direction: i32, last: usize) -> usize {
@@ -223,67 +111,37 @@ fn cycle(position: usize, direction: i32, last: usize) -> usize {
 /// Left or Right on a row. `direction` is 1 or -1.
 pub fn adjust(row: usize, direction: i32, fresh_right: bool) {
     let mut state = state();
-    match item(&mut state, row) {
+    match ITEMS.get(row).copied() {
         Some(Item::Frame) => state.frame = cycle(state.frame, direction, FRAMES.len()),
         Some(Item::Grid) => state.grid = cycle(state.grid, direction, GRIDS.len()),
-        Some(Item::Tint) => state.tint = cycle(state.tint, direction, TINTS.len()),
-        Some(Item::Effect(effect)) => {
-            let range = &EFFECTS[effect];
-            let steps = (state.steps[effect] + direction).clamp(range.minimum, range.maximum);
-            set_steps(&mut state, effect, steps);
+        Some(Item::Wash) => state.wash = cycle(state.wash, direction, WASHES.len()),
+        Some(Item::Slider(index)) => {
+            let range = &SLIDERS[index];
+            state.steps[index] = (state.steps[index] + direction).clamp(range.minimum, range.maximum);
         }
-        Some(Item::ResetAll) if fresh_right => reset_all(&mut state),
+        Some(Item::ResetAll) if fresh_right => *state = OFF,
         _ => {}
-    }
-}
-
-fn reset_all(state: &mut State) {
-    (state.frame, state.grid, state.tint) = (0, 0, 0);
-    for effect in 0..EFFECTS.len() {
-        if state.steps[effect] != 0 {
-            set_steps(state, effect, 0);
-        }
     }
 }
 
 /// Backspace on a row.
 pub fn reset(row: usize) {
     let mut state = state();
-    match item(&mut state, row) {
+    match ITEMS.get(row).copied() {
         Some(Item::Frame) => state.frame = 0,
         Some(Item::Grid) => state.grid = 0,
-        Some(Item::Tint) => state.tint = 0,
-        Some(Item::Effect(effect)) => set_steps(&mut state, effect, 0),
+        Some(Item::Wash) => state.wash = 0,
+        Some(Item::Slider(index)) => state.steps[index] = 0,
         _ => {}
     }
 }
 
-/// Brings back the chosen effects when freecam turns on.
-pub fn resume() {
-    let mut state = state();
-    for effect in 0..EFFECTS.len() {
-        let steps = state.steps[effect];
-        if steps != 0 {
-            // Start from zero so the game's current value is read afresh.
-            state.steps[effect] = 0;
-            set_steps(&mut state, effect, steps);
-        }
-    }
-}
-
-/// Gives the game its own look back, keeping the choices for next time.
-pub fn suspend() {
-    let state = state();
-    let Some(found) = state.found else {
-        return;
-    };
-    for (effect, variables) in found.iter().enumerate() {
-        if let (Some(variables), true) = (variables, state.steps[effect] != 0) {
-            for &variable in variables.iter().take(EFFECTS[effect].variables.len()) {
-                unsafe { sys::timecycleVarClear(variable) };
-            }
-        }
-    }
+/// A full-screen colour for a slider either side of zero: 0xRRGGBBAA, or
+/// `None` at zero. `strongest` is the opacity at ten steps.
+fn layer(steps: i32, down: u32, up: u32, strongest: f32) -> Option<u32> {
+    let colour = if steps < 0 { down } else { up };
+    let alpha = (steps.unsigned_abs().min(10) as f32 / 10.0 * strongest * 255.0).round() as u32;
+    (steps != 0).then_some((colour << 8) | alpha)
 }
 
 /// The two black bars that crop a window to `frame`, as fractions of it:
@@ -302,13 +160,38 @@ fn fill((x, y, width, height): (f32, f32, f32, f32), rgba: u32) {
     unsafe { sys::drawGradient(x, y, width, height, rgba, rgba, 0, 0.0, 0.0) };
 }
 
-/// Draws the tint, bars and grid. The grid is a guide, so it is left out while
+fn gradient((x, y, width, height): (f32, f32, f32, f32), from: u32, to: u32, across: bool) {
+    unsafe { sys::drawGradient(x, y, width, height, from, to, i32::from(across), 0.0, 0.0) };
+}
+
+/// Darkens towards the edges of the screen.
+fn vignette(steps: i32) {
+    let dark = (steps.clamp(0, 10) as f32 * 20.0) as u32;
+    if dark == 0 {
+        return;
+    }
+    let (deep, wide) = (0.35, 0.28);
+    gradient((0.0, 0.0, 1.0, deep), dark, 0, false);
+    gradient((0.0, 1.0 - deep, 1.0, deep), 0, dark, false);
+    gradient((0.0, 0.0, wide, 1.0), dark, 0, true);
+    gradient((1.0 - wide, 0.0, wide, 1.0), 0, dark, true);
+}
+
+/// Draws the looks, bars and grid. The grid is a guide, so it is left out while
 /// the path plays.
 pub fn draw(window_aspect: f32, playing: bool) {
     let state = *state();
-    if let Some((_, colour)) = state.tint.checked_sub(1).map(|i| TINTS[i]) {
-        fill((0.0, 0.0, 1.0, 1.0), colour);
+    let screen = (0.0, 0.0, 1.0, 1.0);
+    let layers = [
+        layer(state.steps[EXPOSURE], 0x00_0000, 0xFF_FFFF, 0.6),
+        layer(state.steps[TEMPERATURE], 0x1E_78FF, 0xFF_8A1E, 0.3),
+        layer(state.steps[TINT], 0x2E_C850, 0xE0_32C8, 0.25),
+        state.wash.checked_sub(1).map(|i| WASHES[i].1),
+    ];
+    for colour in layers.into_iter().flatten() {
+        fill(screen, colour);
     }
+    vignette(state.steps[VIGNETTE]);
     let frame = state.frame.checked_sub(1).map(|i| FRAMES[i].1);
     if let Some(frame) = frame {
         for bar in bars(window_aspect, frame) {
@@ -343,19 +226,11 @@ mod tests {
     }
 
     #[test]
-    fn effects_move_from_the_games_value_and_stop_at_the_floor() {
-        assert_eq!(held(1.0, 2, 0.25, NO_FLOOR), 1.5);
-        assert_eq!(held(0.5, -10, 0.1, 0.0), 0.0);
-        // A game value already under the floor is not forced up to it.
-        assert_eq!(held(-1.0, -1, 0.5, 0.0), -1.0);
+    fn sliders_make_no_layer_at_zero_and_stronger_ones_further_out() {
+        assert_eq!(layer(0, 0x00_0000, 0xFF_FFFF, 0.6), None);
+        assert_eq!(layer(10, 0x00_0000, 0xFF_FFFF, 0.6), Some(0xFFFF_FF99));
+        assert_eq!(layer(-5, 0x00_0000, 0xFF_FFFF, 0.6), Some(0x0000_004D));
         assert_eq!(cycle(0, -1, 3), 0);
         assert_eq!(cycle(3, 1, 3), 3);
-    }
-
-    #[test]
-    fn only_accepted_effects_are_listed() {
-        let mut found = [None; EFFECTS.len()];
-        found[0] = Some([1, 0]);
-        assert_eq!(items(&found), [Item::Frame, Item::Grid, Item::Tint, Item::Effect(0), Item::ResetAll]);
     }
 }

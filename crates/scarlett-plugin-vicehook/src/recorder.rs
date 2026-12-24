@@ -67,7 +67,6 @@ const MF_VIDEO_FORMAT_RGB32: Guid = media_guid(22);
 const MF_VERSION: u32 = 0x0002_0070;
 const PROGRESSIVE: u32 = 2;
 const SOURCE_COPY: u32 = 0x00CC_0020;
-const COLOR_ON_COLOR: i32 = 3;
 const HALFTONE: i32 = 4;
 
 #[repr(C)]
@@ -378,8 +377,9 @@ struct Grabber {
 }
 
 /// The video's size: the chosen height in the monitor's shape, even both ways.
+/// Never larger than the monitor, since enlarging only blurs and blocks.
 fn video_size(width: i32, height: i32, target_height: i32) -> (i32, i32) {
-    let scale = (f64::from(target_height) / f64::from(height.max(1)))
+    let scale = (f64::from(target_height.min(height)) / f64::from(height.max(1)))
         .min(f64::from(MAX_WIDTH) / f64::from(width.max(1)));
     let even = |side: i32| ((f64::from(side) * scale).round() as i32 / 2 * 2).max(2);
     (even(width), even(height))
@@ -451,9 +451,8 @@ impl Grabber {
                 // A straight copy, much cheaper than going through the scaler.
                 BitBlt(self.memory, 0, 0, width, height, self.screen, origin.x, origin.y, SOURCE_COPY)
             } else {
-                // Averaging only helps when shrinking; enlarging can be quick.
-                let shrinking = self.height < height;
-                SetStretchBltMode(self.memory, if shrinking { HALFTONE } else { COLOR_ON_COLOR });
+                // Only ever shrinking, so average the pixels.
+                SetStretchBltMode(self.memory, HALFTONE);
                 SetBrushOrgEx(self.memory, 0, 0, core::ptr::null_mut());
                 StretchBlt(
                     self.memory, 0, 0, self.width, self.height,
@@ -486,6 +485,26 @@ impl Drop for Grabber {
             }
         }
     }
+}
+
+/// The start of a 32-bit BMP holding rows bottom first, as `Grabber` has them.
+fn bmp_header(width: i32, height: i32) -> Vec<u8> {
+    let pixels = width as u32 * height as u32 * 4;
+    let mut header = b"BM".to_vec();
+    for value in [54 + pixels, 0, 54, 40, width as u32, height as u32] {
+        header.extend_from_slice(&value.to_le_bytes());
+    }
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&32u16.to_le_bytes());
+    header.resize(54, 0);
+    header
+}
+
+/// Saves one captured frame untouched by the encoder, to compare with the video.
+fn save_still(file: &Path, width: i32, height: i32, pixels: &[u8]) {
+    let mut bytes = bmp_header(width, height);
+    bytes.extend_from_slice(pixels);
+    let _ = std::fs::write(file.with_extension("bmp"), bytes);
 }
 
 fn file_name(time: [u16; 8]) -> String {
@@ -538,7 +557,11 @@ fn record(
     let mut frames = 0u32;
     while !stop.load(Ordering::Acquire) && started.elapsed() < MAX_LENGTH {
         let time = (started.elapsed().as_secs_f64() * f64::from(RENDER_SPEED) * TICKS_PER_SECOND as f64) as i64;
+        let (width, height) = (grabber.width, grabber.height);
         if let Some(frame) = grabber.grab() {
+            if frames == 0 {
+                save_still(&file, width, height, frame);
+            }
             if let Err(error) = video.write(frame, time) {
                 drop(video);
                 let _ = std::fs::remove_file(&file);
@@ -561,12 +584,16 @@ fn record(
         let _ = std::fs::remove_file(&file);
         return Err(error);
     }
+    let seconds = started.elapsed().as_secs_f32() * RENDER_SPEED;
+    let megabits = std::fs::metadata(&file).map_or(0.0, |data| data.len() as f32 * 8.0 / 1e6 / seconds.max(0.1));
+    let screen = monitor_area(window).map_or((0, 0), |(_, width, height)| (width, height));
     let details = format!(
-        "{}x{} at {} fps, {frames} frames for {:.1} s of video, {encoder} encoder settings",
+        "{}x{} at {} fps from a {}x{} monitor, {frames} frames for {seconds:.1} s of video, {megabits:.0} Mbit/s, {encoder} encoder settings",
         grabber.width,
         grabber.height,
         format.frames_per_second,
-        started.elapsed().as_secs_f32() * RENDER_SPEED
+        screen.0,
+        screen.1
     );
     Ok(Video { file, details })
 }
@@ -666,10 +693,12 @@ mod tests {
     #[test]
     fn video_size_follows_the_monitor_shape() {
         assert_eq!(video_size(1920, 1080, 1080), (1920, 1080));
-        assert_eq!(video_size(1920, 1080, 2160), (3840, 2160));
+        assert_eq!(video_size(1920, 1080, 2160), (1920, 1080));
         assert_eq!(video_size(2560, 1440, 1080), (1920, 1080));
         assert_eq!(video_size(3440, 1440, 1440), (3440, 1440));
         assert_eq!(video_size(5120, 1440, 2160), (3840, 1080));
+        let header = bmp_header(2, 2);
+        assert_eq!((&header[..2], header.len(), header[2]), (&b"BM"[..], 54, 70));
         assert_eq!(file_name([2026, 3, 0, 4, 5, 6, 7, 0]), "scarlett_2026-03-04_05-06-07.mp4");
     }
 

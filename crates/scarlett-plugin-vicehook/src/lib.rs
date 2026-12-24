@@ -82,7 +82,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 37";
+const BUILD: &str = "build 38";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -119,10 +119,10 @@ const MAX_FRAME_SECONDS: f32 = 0.1;
 // After freecam the player stays frozen until the ground has streamed back in.
 const MIN_RELEASE_SECONDS: f32 = 0.5;
 const MAX_RELEASE_SECONDS: f32 = 5.0;
-/// Radius around the camera asked for in high detail while recording.
-const HD_AREA_METRES: f32 = 500.0;
-/// The high-detail area follows the camera once it has moved this far.
-const HD_AREA_STEP_METRES: f32 = 50.0;
+/// Scenery around the first path point that is loaded before the path starts.
+const PRELOAD_METRES: f32 = 300.0;
+/// Longest the start waits for that scenery, in case it never reports ready.
+const PRELOAD_TIMEOUT_SECONDS: f32 = 8.0;
 /// Video seconds held on the last point, so the ending is not cut short.
 const RECORD_TAIL_SECONDS: f32 = 0.5;
 const ROLL_SPEED_DEGREES: f32 = 24.0;
@@ -197,8 +197,8 @@ struct CameraState {
     slowed: bool,
     /// Where on the path the video began.
     record_from: Option<f32>,
-    /// The centre of the high-detail area, while one is set.
-    hd_area: Option<Vec3>,
+    /// Seconds spent loading the first view, while it is still loading.
+    preload: Option<f32>,
 }
 
 /// Menu settings and camera spots; read from disk the first time they're needed.
@@ -369,9 +369,8 @@ fn cleanup(state: &mut Option<CameraState>) {
     let Some(mut camera) = state.take() else {
         return;
     };
-    visuals::suspend();
     restore_speed(&mut camera);
-    clear_hd_area(&mut camera);
+    stop_preload(&mut camera);
 
     save_settings(&camera);
 
@@ -517,11 +516,10 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         recording_started: false,
         slowed: false,
         record_from: None,
-        hd_area: None,
+        preload: None,
     });
 
     raw_mouse::set_capture_active(true);
-    visuals::resume();
     // A P pressed before freecam was on must not start the path now.
     let _ = vicehook::key_pressed(VK_P);
     set_player_control_enabled(false);
@@ -703,6 +701,8 @@ fn start_playback(camera: &mut CameraState) {
     camera.playing = Some(0.0);
     camera.recording_started = false;
     camera.record_from = None;
+    STREAMING::NEW_LOAD_SCENE_START_SPHERE(game_vector(first.position), PRELOAD_METRES, 0);
+    camera.preload = Some(0.0);
     // Keep any changed timings even if the game closes mid-shot.
     save(saved());
 }
@@ -717,6 +717,18 @@ fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
         recorder::Phase::Capturing(video_seconds) => *camera.record_from.get_or_insert(elapsed) + video_seconds,
     };
     let value = saved();
+    // The path does not set off until the first view has loaded.
+    let elapsed = match camera.preload {
+        Some(waited) if STREAMING::IS_LOAD_SCENE_LOADED() || waited >= PRELOAD_TIMEOUT_SECONDS => {
+            stop_preload(camera);
+            elapsed
+        }
+        Some(waited) => {
+            camera.preload = Some(waited + delta_seconds);
+            elapsed.min(value.path_delay - 0.001)
+        }
+        None => elapsed,
+    };
     let Some((view, finished)) = playback::view_at(&value, elapsed) else {
         camera.playing = None;
         return;
@@ -1137,7 +1149,7 @@ fn draw_settings_menu(camera: &CameraState) {
 fn update_recording(camera: &mut CameraState) {
     let Some(elapsed) = camera.playing else {
         recorder::stop();
-        clear_hd_area(camera);
+        stop_preload(camera);
         restore_speed(camera);
         return;
     };
@@ -1145,17 +1157,6 @@ fn update_recording(camera: &mut CameraState) {
     let Some(format) = value.video.checked_sub(1) else {
         return;
     };
-    // From the start delay on, so scenery has time to load before recording.
-    // Only moved now and then, so loading is not restarted every tick.
-    let position = camera.pose.position;
-    let moved_far = camera.hd_area.is_none_or(|centre| {
-        let (x, y, z) = (position.x - centre.x, position.y - centre.y, position.z - centre.z);
-        x * x + y * y + z * z > HD_AREA_STEP_METRES * HD_AREA_STEP_METRES
-    });
-    if moved_far {
-        STREAMING::SET_HD_AREA(game_vector(position), HD_AREA_METRES);
-        camera.hd_area = Some(position);
-    }
     if !camera.recording_started && elapsed >= value.path_delay && camera.menu_fade <= 0.0 {
         camera.recording_started = true;
         if let Err(reason) = recorder::start(raw_mouse::game_window(), format) {
@@ -1170,9 +1171,9 @@ fn update_recording(camera: &mut CameraState) {
     }
 }
 
-fn clear_hd_area(camera: &mut CameraState) {
-    if camera.hd_area.take().is_some() {
-        STREAMING::CLEAR_HD_AREA();
+fn stop_preload(camera: &mut CameraState) {
+    if camera.preload.take().is_some() {
+        STREAMING::NEW_LOAD_SCENE_STOP();
     }
 }
 
