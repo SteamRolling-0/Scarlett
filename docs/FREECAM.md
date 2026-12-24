@@ -94,9 +94,11 @@ On the Path page, fly to a view and run **Add Point** (Right), up to 20 times. *
 
 **Export to CSV** writes `%APPDATA%\Scarlett\camera_path.csv` at 30 rows per second: position in game coordinates (Z up), pitch, roll and yaw in degrees, and field of view. With **Video** set to a size and frame rate, playing the path also saves `%USERPROFILE%\Videos\Scarlett\scarlett_<date>_<time>.mp4` (H.264, no sound), from the end of the start delay until the path finishes or is stopped. While recording, the game and camera run at quarter speed and the video is timed to play at normal speed, so a 10-second path takes 40 seconds. A size above the monitor's resolution is recorded at the monitor's. The first captured frame is also saved as a `.bmp` beside the video. It copies the whole monitor the game is on, so use borderless mode and keep the game in front; anything drawn over it, such as other overlays, is recorded too. Closing the game mid-recording leaves an unplayable file. Playback has not yet been confirmed in game.
 
-## Visuals
+## Photo
 
-**Frame** (crop bars), **Grid**, **Colour Wash**, **Exposure**, **Temperature**, **Tint** and **Vignette** are layers Scarlett draws over the picture while freecam is on. They are not true colour grading. The grid is hidden while a path plays. Game-side image values were tried and removed: plugin code runs on only some frames, so they flickered.
+- **Take Photo** closes the menu and saves a PNG to `Pictures\Scarlett`. With no looks on, it saves the game's picture alone. With looks on, other mods' overlays can appear too. Open the menu again with Num Enter.
+- **Frame** (crop bars), **Grid**, **Colour Wash**, **Exposure**, **Temperature**, **Tint**, **Vignette** and **Edge Blur** are layers drawn over the picture. They are not true colour grading or depth of field. The grid is left out of photos and videos. Bars are drawn into the image, so a photo keeps the screen's size.
+- **Vehicle**, **Headlights** and **Indicators** act on the vehicle you last used, and are restored when you exit.
 
 Weather and time are now both on the **World** page. **Traffic** and **Pedestrians** there run from Empty to 5×, or Game Default; turning one above 1× also asks the game to fill the streets at once. Like weather, they stay after freecam is turned off.
 

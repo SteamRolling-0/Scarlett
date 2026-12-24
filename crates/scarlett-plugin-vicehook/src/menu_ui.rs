@@ -20,7 +20,7 @@ const ROW_HEIGHT: f32 = 0.098;
 const ROW_GAP: f32 = 0.012;
 const ACTION_HEIGHT: f32 = 0.056;
 const HINT_ROW: f32 = 0.036;
-pub const PAGES: [&str; 5] = ["Camera", "Tools", "Path", "Visuals", "World"];
+pub const PAGES: [&str; 5] = ["Camera", "Tools", "Path", "Photo", "World"];
 /// Pages where Backspace resets a setting.
 const CAMERA_PAGE: usize = 0;
 const VISUALS_PAGE: usize = 3;

@@ -4,6 +4,7 @@
 mod blips;
 mod menu_ui;
 mod persist;
+mod photo;
 mod playback;
 mod raw_mouse;
 mod recorder;
@@ -82,7 +83,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 39";
+const BUILD: &str = "build 40";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -371,6 +372,8 @@ fn cleanup(state: &mut Option<CameraState>) {
     };
     restore_speed(&mut camera);
     stop_preload(&mut camera);
+    visuals::restore_vehicle();
+    photo::cancel();
 
     save_settings(&camera);
 
@@ -993,7 +996,12 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
             PAGE_CAMERA => adjust_selected_setting(camera, direction),
             PAGE_TOOLS => use_tool(camera, direction as i32, fresh_right),
             PAGE_PATH => use_path(camera, direction as i32, fresh_right),
-            PAGE_VISUALS => visuals::adjust(camera.selected_setting, direction as i32, fresh_right),
+            PAGE_VISUALS => {
+                if visuals::adjust(camera.selected_setting, direction as i32, fresh_right) {
+                    camera.menu_open = false;
+                    photo::request();
+                }
+            }
             _ => match camera.selected_setting.checked_sub(world::WEATHER_ROWS) {
                 None => world::adjust_weather(camera.selected_setting, direction as i32),
                 Some(row) if row < world::TIME_ROWS => world::adjust_time(row, direction as i32),
@@ -1152,6 +1160,20 @@ fn draw_settings_menu(camera: &CameraState) {
             .then(|| core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("")),
     };
     menu_ui::draw(&menu, raw_mouse::window_aspect(), camera.menu_fade);
+}
+
+fn update_photo(camera: &CameraState) {
+    let clear = !camera.menu_open && camera.menu_fade <= 0.0;
+    let Some(outcome) = photo::update(clear, visuals::has_layers()) else {
+        return;
+    };
+    match outcome {
+        Ok(file) => {
+            vicehook::log(&format!("SCARLETT: Photo saved to {}", file.display()));
+            vicehook::notify("SCARLETT: Photo saved to Pictures\\Scarlett");
+        }
+        Err(reason) => vicehook::notify(&format!("SCARLETT: {reason}")),
+    }
 }
 
 /// Records while the path is moving, with the menu fully gone.
@@ -1359,7 +1381,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         update_settings_menu(camera, delta_seconds);
     }
     // Under the menu, so the menu stays readable.
-    visuals::draw(raw_mouse::window_aspect(), camera.playing.is_some());
+    // The guide grid stays off the screen while a path plays or a photo is taken.
+    let guides_off = camera.playing.is_some() || photo::busy();
+    visuals::draw(raw_mouse::window_aspect(), guides_off);
     // Drawn while open and while fading out. The camera stays under control.
     if camera.menu_fade > 0.0 {
         draw_settings_menu(camera);
@@ -1378,6 +1402,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         None => fly(camera, mouse, delta_seconds),
     }
     update_recording(camera);
+    update_photo(camera);
 
     let position = camera.pose.position;
     let velocity = if delta_seconds > 0.0 {

@@ -1,12 +1,13 @@
-//! The menu's Visuals page: photo-style framing and looks, drawn by Scarlett
-//! over the picture while freecam is on.
+//! The menu's Photo page: taking stills, framing and looks drawn by Scarlett
+//! over the picture, and the vehicle's visibility and lights.
 //!
 //! They are layers on the overlay, not changes to the game's rendering. The
 //! game runs plugin code on only some frames, so anything that has to be renewed
 //! every frame flickers; an overlay stays up until it is drawn again.
 
 use std::sync::{Mutex, MutexGuard};
-use vicehook::sys;
+use vicehook::natives::{ENTITY, PLAYER, VEHICLE};
+use vicehook::{sys, Entity};
 
 /// A look with a slider.
 struct Slider {
@@ -15,26 +16,43 @@ struct Slider {
     maximum: i32,
 }
 
-const SLIDERS: [Slider; 4] = [
+const SLIDERS: [Slider; 5] = [
     Slider { label: "Exposure", minimum: -10, maximum: 10 },
     Slider { label: "Temperature", minimum: -10, maximum: 10 },
     Slider { label: "Tint", minimum: -10, maximum: 10 },
     Slider { label: "Vignette", minimum: 0, maximum: 10 },
+    Slider { label: "Edge Blur", minimum: 0, maximum: 10 },
 ];
 const EXPOSURE: usize = 0;
 const TEMPERATURE: usize = 1;
 const TINT: usize = 2;
 const VIGNETTE: usize = 3;
+const EDGE_BLUR: usize = 4;
+const HEADLIGHTS: [&str; 3] = ["Off", "On", "High Beam"];
+const INDICATORS: [&str; 3] = ["Left", "Right", "Hazards"];
 
 /// Frame shapes, as width divided by height.
-const FRAMES: [(&str, f32); 6] =
-    [("2.39:1", 2.39), ("2:1", 2.0), ("1.85:1", 1.85), ("4:3", 4.0 / 3.0), ("1:1", 1.0), ("9:16", 9.0 / 16.0)];
+const FRAMES: [(&str, f32); 9] = [
+    ("2.39:1", 2.39),
+    ("2.35:1", 2.35),
+    ("2:1", 2.0),
+    ("1.85:1", 1.85),
+    ("16:9", 16.0 / 9.0),
+    ("4:3", 4.0 / 3.0),
+    ("1:1", 1.0),
+    ("4:5", 0.8),
+    ("9:16", 9.0 / 16.0),
+];
 const GRIDS: [&str; 2] = ["Thirds", "Centre"];
 /// (name, colour laid over the picture as 0xRRGGBBAA)
 const WASHES: [(&str, u32); 3] = [("Sepia", 0x7A4A_1848), ("Night", 0x0818_4868), ("Rose", 0xFF3A_6E22)];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
+    TakePhoto,
+    Vehicle,
+    Headlights,
+    Indicators,
     Frame,
     Grid,
     Wash,
@@ -42,7 +60,8 @@ enum Item {
     ResetAll,
 }
 
-const ITEMS: [Item; 8] = [
+const ITEMS: [Item; 13] = [
+    Item::TakePhoto,
     Item::Frame,
     Item::Grid,
     Item::Wash,
@@ -50,6 +69,10 @@ const ITEMS: [Item; 8] = [
     Item::Slider(TEMPERATURE),
     Item::Slider(TINT),
     Item::Slider(VIGNETTE),
+    Item::Slider(EDGE_BLUR),
+    Item::Vehicle,
+    Item::Headlights,
+    Item::Indicators,
     Item::ResetAll,
 ];
 
@@ -59,13 +82,39 @@ struct State {
     grid: usize,
     wash: usize,
     steps: [i32; SLIDERS.len()],
+    hide_vehicle: bool,
+    /// Positions in the lists, one past; 0 is the game's own.
+    headlights: usize,
+    indicators: usize,
+    /// The vehicle those were applied to.
+    vehicle: Option<Entity>,
 }
 
-const OFF: State = State { frame: 0, grid: 0, wash: 0, steps: [0; SLIDERS.len()] };
+const OFF: State = State {
+    frame: 0,
+    grid: 0,
+    wash: 0,
+    steps: [0; SLIDERS.len()],
+    hide_vehicle: false,
+    headlights: 0,
+    indicators: 0,
+    vehicle: None,
+};
 static STATE: Mutex<State> = Mutex::new(OFF);
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl State {
+    fn has_layers(&self) -> bool {
+        self.frame != 0 || self.wash != 0 || self.steps.iter().any(|&steps| steps != 0)
+    }
+}
+
+/// Whether anything of Scarlett's is drawn that belongs in a photo.
+pub fn has_layers() -> bool {
+    state().has_layers()
 }
 
 /// A row for the menu: (label, value, slider position or `None` for a list).
@@ -81,6 +130,14 @@ pub fn rows() -> Vec<Shown> {
     ITEMS
         .into_iter()
         .map(|item| match item {
+            Item::TakePhoto => ("Take Photo", "Press →".to_owned(), None),
+            Item::Vehicle => ("Vehicle", if state.hide_vehicle { "Hidden" } else { "Visible" }.to_owned(), None),
+            Item::Headlights => (
+                "Headlights",
+                state.headlights.checked_sub(1).map_or("Game Default", |i| HEADLIGHTS[i]).to_owned(),
+                None,
+            ),
+            Item::Indicators => choice("Indicators", state.indicators, |i| INDICATORS[i]),
             Item::Frame => choice("Frame", state.frame, |i| FRAMES[i].0),
             Item::Grid => choice("Grid", state.grid, |i| GRIDS[i]),
             Item::Wash => choice("Colour Wash", state.wash, |i| WASHES[i].0),
@@ -108,10 +165,12 @@ fn cycle(position: usize, direction: i32, last: usize) -> usize {
     position.saturating_add_signed(direction as isize).min(last)
 }
 
-/// Left or Right on a row. `direction` is 1 or -1.
-pub fn adjust(row: usize, direction: i32, fresh_right: bool) {
+/// Left or Right on a row. `direction` is 1 or -1. Returns true when a photo was
+/// asked for.
+pub fn adjust(row: usize, direction: i32, fresh_right: bool) -> bool {
     let mut state = state();
     match ITEMS.get(row).copied() {
+        Some(Item::TakePhoto) => return fresh_right,
         Some(Item::Frame) => state.frame = cycle(state.frame, direction, FRAMES.len()),
         Some(Item::Grid) => state.grid = cycle(state.grid, direction, GRIDS.len()),
         Some(Item::Wash) => state.wash = cycle(state.wash, direction, WASHES.len()),
@@ -119,9 +178,22 @@ pub fn adjust(row: usize, direction: i32, fresh_right: bool) {
             let range = &SLIDERS[index];
             state.steps[index] = (state.steps[index] + direction).clamp(range.minimum, range.maximum);
         }
-        Some(Item::ResetAll) if fresh_right => *state = OFF,
+        Some(Item::Vehicle) => {
+            state.hide_vehicle = direction > 0;
+            apply_vehicle(&mut state);
+        }
+        Some(Item::Headlights) => {
+            state.headlights = cycle(state.headlights, direction, HEADLIGHTS.len());
+            apply_vehicle(&mut state);
+        }
+        Some(Item::Indicators) => {
+            state.indicators = cycle(state.indicators, direction, INDICATORS.len());
+            apply_vehicle(&mut state);
+        }
+        Some(Item::ResetAll) if fresh_right => reset_all(&mut state),
         _ => {}
     }
+    false
 }
 
 /// Backspace on a row.
@@ -132,8 +204,66 @@ pub fn reset(row: usize) {
         Some(Item::Grid) => state.grid = 0,
         Some(Item::Wash) => state.wash = 0,
         Some(Item::Slider(index)) => state.steps[index] = 0,
+        Some(Item::Vehicle) => {
+            state.hide_vehicle = false;
+            apply_vehicle(&mut state);
+        }
+        Some(Item::Headlights) => {
+            state.headlights = 0;
+            apply_vehicle(&mut state);
+        }
+        Some(Item::Indicators) => {
+            state.indicators = 0;
+            apply_vehicle(&mut state);
+        }
         _ => {}
     }
+}
+
+/// Puts the vehicle back as the game had it, for when freecam ends.
+pub fn restore_vehicle() {
+    let mut state = state();
+    if let Some(vehicle) = state.vehicle.take() {
+        dress(vehicle, false, 0, 0);
+    }
+    (state.hide_vehicle, state.headlights, state.indicators) = (false, 0, 0);
+}
+
+fn reset_all(state: &mut State) {
+    if let Some(vehicle) = state.vehicle {
+        dress(vehicle, false, 0, 0);
+    }
+    *state = OFF;
+}
+
+/// Applies the choices to the vehicle the player last used.
+fn apply_vehicle(state: &mut State) {
+    let vehicle = PLAYER::GET_PLAYERS_LAST_VEHICLE();
+    if !vehicle.valid() || !ENTITY::DOES_ENTITY_EXIST(vehicle) {
+        vicehook::notify("SCARLETT: Use a vehicle, get out, then try again");
+        (state.hide_vehicle, state.headlights, state.indicators) = (false, 0, 0);
+        return;
+    }
+    state.vehicle = Some(vehicle);
+    dress(vehicle, state.hide_vehicle, state.headlights, state.indicators);
+}
+
+fn dress(vehicle: Entity, hidden: bool, headlights: usize, indicators: usize) {
+    if !ENTITY::DOES_ENTITY_EXIST(vehicle) {
+        return;
+    }
+    ENTITY::SET_ENTITY_VISIBLE(vehicle, !hidden);
+    // 0 leaves the lights to the game, 1 forces them off and 2 on.
+    let lights = match headlights {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    };
+    VEHICLE::SET_VEHICLE_LIGHTS(vehicle, lights);
+    VEHICLE::SET_VEHICLE_FULLBEAM(vehicle, headlights == 3);
+    // The second argument picks the side: true for the left.
+    VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS(vehicle, true, matches!(indicators, 1 | 3));
+    VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS(vehicle, false, matches!(indicators, 2 | 3));
 }
 
 /// A full-screen colour for a slider either side of zero: 0xRRGGBBAA, or
@@ -164,6 +294,19 @@ fn gradient((x, y, width, height): (f32, f32, f32, f32), from: u32, to: u32, acr
     unsafe { sys::drawGradient(x, y, width, height, from, to, i32::from(across), 0.0, 0.0) };
 }
 
+/// Blurs the top and bottom of the picture, a stand-in for depth of field.
+/// Needs ViceHook's overlay drawn in the game's frame, which is its default.
+fn edge_blur(steps: i32) {
+    let strength = steps.clamp(0, 10) as f32 * 0.002;
+    if strength == 0.0 {
+        return;
+    }
+    // Two bands each side, so the blur eases in.
+    for (y, height, share) in [(0.0, 0.12, 1.0), (0.12, 0.14, 0.45), (0.74, 0.14, 0.45), (0.88, 0.12, 1.0)] {
+        unsafe { sys::drawBlur(0.0, y, 1.0, height, strength * share, 0) };
+    }
+}
+
 /// Darkens towards the edges of the screen.
 fn vignette(steps: i32) {
     let dark = (steps.clamp(0, 10) as f32 * 20.0) as u32;
@@ -182,6 +325,7 @@ fn vignette(steps: i32) {
 pub fn draw(window_aspect: f32, playing: bool) {
     let state = *state();
     let screen = (0.0, 0.0, 1.0, 1.0);
+    edge_blur(state.steps[EDGE_BLUR]);
     let layers = [
         layer(state.steps[EXPOSURE], 0x00_0000, 0xFF_FFFF, 0.6),
         layer(state.steps[TEMPERATURE], 0x1E_78FF, 0xFF_8A1E, 0.3),

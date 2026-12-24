@@ -507,19 +507,24 @@ fn save_still(file: &Path, width: i32, height: i32, pixels: &[u8]) {
     let _ = std::fs::write(file.with_extension("bmp"), bytes);
 }
 
-fn file_name(time: [u16; 8]) -> String {
+/// A file name made from the local time.
+pub fn file_name(extension: &str) -> String {
+    let mut time = [0u16; 8];
+    unsafe { GetLocalTime(&mut time) };
+    stamped(time, extension)
+}
+
+fn stamped(time: [u16; 8], extension: &str) -> String {
     // SYSTEMTIME: year, month, weekday, day, hour, minute, second, millisecond.
     let [year, month, _, day, hour, minute, second, _] = time;
-    format!("scarlett_{year}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}.mp4")
+    format!("scarlett_{year}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}.{extension}")
 }
 
 fn new_file() -> Result<PathBuf, String> {
     let home = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?;
     let folder = PathBuf::from(home).join("Videos").join("Scarlett");
     std::fs::create_dir_all(&folder).map_err(|error| format!("Could not create the video folder: {error}"))?;
-    let mut time = [0u16; 8];
-    unsafe { GetLocalTime(&mut time) };
-    Ok(folder.join(file_name(time)))
+    Ok(folder.join(file_name("mp4")))
 }
 
 /// A finished video.
@@ -699,7 +704,7 @@ mod tests {
         assert_eq!(video_size(5120, 1440, 2160), (3840, 1080));
         let header = bmp_header(2, 2);
         assert_eq!((&header[..2], header.len(), header[2]), (&b"BM"[..], 54, 70));
-        assert_eq!(file_name([2026, 3, 0, 4, 5, 6, 7, 0]), "scarlett_2026-03-04_05-06-07.mp4");
+        assert_eq!(stamped([2026, 3, 0, 4, 5, 6, 7, 0], "mp4"), "scarlett_2026-03-04_05-06-07.mp4");
     }
 
     /// Runs the real Windows encoder, so only on Windows.
