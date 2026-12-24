@@ -1,8 +1,8 @@
-//! Controls for the menu's Weather and Time pages. These are
+//! Controls for the menu's World page: weather, time and crowds. These are
 //! game-wide, so they stay as chosen when freecam is turned off.
 
 use std::sync::{Mutex, MutexGuard};
-use vicehook::natives::{CLOCK, MISC};
+use vicehook::natives::{CLOCK, MISC, PED, VEHICLE};
 
 /// (name shown, game name). Position 0 in the menu is the game's own weather,
 /// so these start at 1.
@@ -41,6 +41,9 @@ const WEATHERS: [(&str, &str); 33] = [
     ("Hurricane", "AM_Hurricane"),
     ("Sandstorm", "SandStorm"),
 ];
+/// (name shown, multiplier). Position 0 in the menu leaves the game alone,
+/// so these start at 1.
+const CROWDS: [(&str, f32); 6] = [("Empty", 0.0), ("0.5×", 0.5), ("1.5×", 1.5), ("2×", 2.0), ("3×", 3.0), ("5×", 5.0)];
 const TIME_STEP_MINUTES: i32 = 30;
 const DAY_MINUTES: i32 = 24 * 60;
 
@@ -51,6 +54,12 @@ struct World {
     original_weather: u32,
     weather_frozen: bool,
     clock_frozen: bool,
+    /// Positions in `CROWDS`, one past; 0 is the game's own.
+    traffic: usize,
+    pedestrians: usize,
+    /// Set when crowds were turned up, to fill the streets on the next tick.
+    fill_traffic: bool,
+    fill_pedestrians: bool,
 }
 
 static WORLD: Mutex<World> = Mutex::new(World {
@@ -58,6 +67,10 @@ static WORLD: Mutex<World> = Mutex::new(World {
     original_weather: 0,
     weather_frozen: false,
     clock_frozen: false,
+    traffic: 0,
+    pedestrians: 0,
+    fill_traffic: false,
+    fill_pedestrians: false,
 });
 
 fn world() -> MutexGuard<'static, World> {
@@ -72,6 +85,56 @@ fn switch(label: &'static str, on: bool) -> Shown {
 
 pub const WEATHER_ROWS: usize = 2;
 pub const TIME_ROWS: usize = 3;
+pub const CROWD_ROWS: usize = 2;
+
+pub fn crowd_rows() -> [Shown; CROWD_ROWS] {
+    let state = *world();
+    let shown = |label, position: usize| {
+        let value = position.checked_sub(1).map_or("Game Default", |index| CROWDS[index].0);
+        (label, value.to_owned(), position as f32 / CROWDS.len() as f32)
+    };
+    [shown("Traffic", state.traffic), shown("Pedestrians", state.pedestrians)]
+}
+
+/// One arrow step on a crowd row.
+pub fn adjust_crowd(row: usize, direction: i32) {
+    let mut state = world();
+    let current = if row == 0 { state.traffic } else { state.pedestrians };
+    let next = step_position(current, direction, CROWDS.len());
+    if next == current {
+        return;
+    }
+    let fill = next.checked_sub(1).is_some_and(|index| CROWDS[index].1 > 1.0);
+    if row == 0 {
+        state.traffic = next;
+        state.fill_traffic = fill;
+    } else {
+        state.pedestrians = next;
+        state.fill_pedestrians = fill;
+    }
+}
+
+/// Renews the crowd settings, which the game forgets after each frame.
+pub fn tick() {
+    let mut state = world();
+    if let Some(index) = state.traffic.checked_sub(1) {
+        let amount = CROWDS[index].1;
+        VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(amount);
+        VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(amount);
+        VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(amount);
+    }
+    if let Some(index) = state.pedestrians.checked_sub(1) {
+        let amount = CROWDS[index].1;
+        PED::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME(amount);
+        PED::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME(amount);
+    }
+    if std::mem::take(&mut state.fill_traffic) {
+        VEHICLE::INSTANTLY_FILL_VEHICLE_POPULATION();
+    }
+    if std::mem::take(&mut state.fill_pedestrians) {
+        PED::INSTANTLY_FILL_PED_POPULATION();
+    }
+}
 
 pub fn weather_rows() -> [Shown; WEATHER_ROWS] {
     let state = *world();

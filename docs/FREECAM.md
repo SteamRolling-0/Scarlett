@@ -98,5 +98,5 @@ On the Path page, fly to a view and run **Add Point** (Right), up to 20 times. *
 
 **Frame** (crop bars), **Grid**, **Colour Wash**, **Exposure**, **Temperature**, **Tint** and **Vignette** are layers Scarlett draws over the picture while freecam is on. They are not true colour grading. The grid is hidden while a path plays. Game-side image values were tried and removed: plugin code runs on only some frames, so they flickered.
 
-Weather and time are now both on the **World** page.
+Weather and time are now both on the **World** page. **Traffic** and **Pedestrians** there run from Empty to 5×, or Game Default; turning one above 1× also asks the game to fill the streets at once. Like weather, they stay after freecam is turned off.
 

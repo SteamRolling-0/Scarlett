@@ -82,7 +82,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 38";
+const BUILD: &str = "build 39";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -136,8 +136,8 @@ const PAGE_TOOLS: usize = 1;
 const PAGE_PATH: usize = 2;
 const PAGE_VISUALS: usize = 3;
 const PAGE_WORLD: usize = 4;
-/// Visual settings shown at once; the list scrolls.
-const VISIBLE_VISUALS: usize = 6;
+/// Settings shown at once on the longer pages, which scroll.
+const VISIBLE_ROWS: usize = 6;
 // Settings on the Path page.
 const ROW_ADD_POINT: usize = 0;
 const ROW_REMOVE_POINT: usize = 1;
@@ -874,7 +874,7 @@ fn page_rows(page: usize) -> usize {
         PAGE_CAMERA | PAGE_TOOLS => 5,
         PAGE_PATH => 9,
         PAGE_VISUALS => visuals::row_count(),
-        _ => world::WEATHER_ROWS + world::TIME_ROWS,
+        _ => world::WEATHER_ROWS + world::TIME_ROWS + world::CROWD_ROWS,
     }
 }
 
@@ -973,7 +973,10 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     let direction = f32::from(i8::from(increase) - i8::from(decrease));
     // Step through long lists slowly enough to see each choice.
     let is_list = match camera.menu_page {
-        PAGE_WORLD | PAGE_TOOLS => camera.selected_setting == 0,
+        PAGE_TOOLS => camera.selected_setting == 0,
+        PAGE_WORLD => {
+            camera.selected_setting == 0 || camera.selected_setting >= world::WEATHER_ROWS + world::TIME_ROWS
+        }
         PAGE_VISUALS => visuals::is_list(camera.selected_setting),
         _ => false,
     };
@@ -993,7 +996,8 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
             PAGE_VISUALS => visuals::adjust(camera.selected_setting, direction as i32, fresh_right),
             _ => match camera.selected_setting.checked_sub(world::WEATHER_ROWS) {
                 None => world::adjust_weather(camera.selected_setting, direction as i32),
-                Some(row) => world::adjust_time(row, direction as i32),
+                Some(row) if row < world::TIME_ROWS => world::adjust_time(row, direction as i32),
+                Some(row) => world::adjust_crowd(row - world::TIME_ROWS, direction as i32),
             },
         }
     }
@@ -1121,17 +1125,22 @@ fn draw_settings_menu(camera: &CameraState) {
         PAGE_TOOLS => tool_rows().into(),
         PAGE_PATH => path_rows().into(),
         PAGE_VISUALS => visuals::rows().into_iter().map(visual_row).collect(),
-        _ => world::weather_rows().into_iter().chain(world::time_rows()).map(shown).collect(),
+        _ => world::weather_rows()
+            .into_iter()
+            .chain(world::time_rows())
+            .chain(world::crowd_rows())
+            .map(shown)
+            .collect(),
     };
     // Long lists scroll to keep the selected row in view.
     let mut selected = camera.selected_setting;
     let mut position = None;
-    if camera.menu_page == PAGE_VISUALS {
+    if matches!(camera.menu_page, PAGE_VISUALS | PAGE_WORLD) {
         let count = rows.len();
-        let first = first_visible(selected, count, VISIBLE_VISUALS);
+        let first = first_visible(selected, count, VISIBLE_ROWS);
         position = Some((selected + 1, count));
         selected -= first;
-        rows = rows.into_iter().skip(first).take(VISIBLE_VISUALS).collect();
+        rows = rows.into_iter().skip(first).take(VISIBLE_ROWS).collect();
     }
     let menu = menu_ui::Menu {
         rows,
@@ -1405,6 +1414,7 @@ fn run_camera_loop() {
 
         update_release(delta_seconds);
         report_recording();
+        world::tick();
         update_freecam(&mut lock_state(), delta_seconds);
         vicehook::wait(0);
     }
