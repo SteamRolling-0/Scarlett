@@ -79,7 +79,11 @@ pub fn view_at(saved: &Saved, elapsed: f32) -> Option<Moment> {
         .filter(|&leg| saved.markers[leg].leg.blend == Blend::Fade)
         .map(|leg| 1.0 - (into - path.time_of(leg + 1)).abs() / DIP_SECONDS)
         .fold(0.0, f32::max);
-    let ends = if saved.fade {
+    let shown = elapsed - saved.path_delay;
+    let ends = if saved.fade && shown < 0.0 {
+        // Out to black just before setting off, rather than for the whole delay.
+        (1.0 + shown / DIP_SECONDS).clamp(0.0, 1.0)
+    } else if saved.fade {
         let fade_time = FADE_SECONDS.min(total / 2.0);
         (1.0 - into.min(total - into) / fade_time).clamp(0.0, 1.0)
     } else {
@@ -87,7 +91,6 @@ pub fn view_at(saved: &Saved, elapsed: f32) -> Option<Moment> {
     };
     let mut view = sample.view;
     shake(&mut view.orientation, into, persist::SHAKES[marker.shake.min(persist::SHAKES.len() - 1)].1);
-    let shown = elapsed - saved.path_delay;
     let title = if (0.0..TITLE_SECONDS).contains(&shown) {
         (shown / 0.5).min((TITLE_SECONDS - shown) / 0.8).min(1.0)
     } else {
@@ -260,6 +263,7 @@ mod tests {
         value.fade = true;
         let fade = |elapsed| view_at(&value, elapsed).expect("two points").fade;
         assert_eq!((fade(3.0), fade(8.0), fade(13.0)), (1.0, 0.0, 1.0));
+        assert_eq!(fade(1.0), 0.0);
     }
 
     #[test]

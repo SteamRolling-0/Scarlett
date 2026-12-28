@@ -14,9 +14,9 @@ const FADE_SECONDS: f32 = 0.18;
 const WIDTH: f32 = 0.355;
 /// Where the first setting card starts, and the space below the key hints.
 const ROWS_TOP: f32 = 0.100;
-const FOOTER_SPACE: f32 = 0.092;
+const FOOTER_SPACE: f32 = 0.056;
 const PADDING: f32 = 0.022;
-const ROW_HEIGHT: f32 = 0.098;
+const ROW_HEIGHT: f32 = 0.088;
 const ROW_GAP: f32 = 0.012;
 const ACTION_HEIGHT: f32 = 0.056;
 const HINT_ROW: f32 = 0.036;
@@ -24,9 +24,6 @@ pub const PAGES: [&str; 5] = ["Camera", "Tools", "Editor", "Photo", "World"];
 /// Pages where Backspace resets a setting.
 const CAMERA_PAGE: usize = 0;
 const VISUALS_PAGE: usize = 3;
-/// Where each tab starts, chosen so the gaps between the names look even.
-const TAB_OFFSETS: [f32; PAGES.len()] = [0.0, 0.078, 0.138, 0.192, 0.266];
-
 const TEXT: u32 = 0xF4F7F9FF;
 const MUTED: u32 = 0x8D99A8FF;
 const ACCENT: u32 = 0xFF2B1CFF;
@@ -157,10 +154,9 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     let card_height = |row: &Row| if row.slider { ROW_HEIGHT } else { ACTION_HEIGHT };
     let cards: f32 = menu.rows.iter().map(|row| card_height(row) + ROW_GAP).sum();
     let footer = y + ROWS_TOP + cards + 0.008;
-    // Pages that can reset a setting have a third line of hints.
+    // Pages with typing or reset have a second line of hints.
     let resets = menu.page == CAMERA_PAGE || menu.page == VISUALS_PAGE;
-    // The row counter of a scrolling list sits on that line too.
-    let extra = if (resets || menu.position.is_some()) && menu.typing.is_none() { HINT_ROW } else { 0.0 };
+    let extra = if resets && menu.typing.is_none() { HINT_ROW } else { 0.0 };
     let about = if menu.help.is_some() && menu.typing.is_none() { HINT_ROW } else { 0.0 };
     let height = footer + FOOTER_SPACE + extra + about - y;
 
@@ -174,13 +170,15 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
 
     // Header.
     canvas.text("SCARLETT", left, y + 0.027, 0.026, TEXT, Align::Left, Weight::Semibold);
+    // Equal slots, so the names are evenly spread whatever their length.
+    let slot = inner / PAGES.len() as f32;
     for (page, name) in PAGES.into_iter().enumerate() {
-        let tab_x = left + TAB_OFFSETS[page];
+        let centre = left + slot * (page as f32 + 0.5);
         let active = page == menu.page;
         if active {
-            canvas.fill(tab_x, y + 0.085, 0.034, 0.003, ACCENT, 0.0015);
+            canvas.fill(centre - slot / 2.0 + 0.004, y + 0.061, slot - 0.008, 0.028, 0xFF2B1C2E, 0.015);
         }
-        canvas.text(name, tab_x, y + 0.062, 0.015, if active { TEXT } else { MUTED }, Align::Left, Weight::Semibold);
+        canvas.text(name, centre, y + 0.067, 0.015, if active { TEXT } else { MUTED }, Align::Centre, Weight::Semibold);
     }
 
     let pill = 0.124;
@@ -212,7 +210,7 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
             continue;
         }
         let ratio = row.ratio.clamp(0.0, 1.0);
-        let track_y = top + 0.068;
+        let track_y = top + 0.060;
         canvas.fill(text_left, track_y, track, 0.006, 0xFFFFFF18, 0.003);
         if ratio > 0.0 {
             canvas.push_box(text_left, track_y, (track * ratio).max(0.006), 0.006, ACCENT, ACCENT_END, true, 0.003, 0.0);
@@ -240,26 +238,32 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         }
         None => {
             if let Some(help) = menu.help {
-                canvas.text(help, left, footer + 0.006, 0.0145, TEXT, Align::Left, Weight::Regular);
+                canvas.fill(left, footer, inner, 0.001, 0xFFFFFF18, 0.0);
+                canvas.text(help, left, footer + 0.012, 0.0140, MUTED, Align::Left, Weight::Regular);
             }
             let footer = footer + about;
-            // Two columns of hints, so they fit a narrow panel.
-            let second = left + inner / 2.0 + 0.012;
-            let lower = footer + 0.040;
+            // One line for moving around; a second for this page's extras.
+            let third = inner / 3.0;
             canvas.hint(left, footer + 0.004, 0.040, "↑ ↓", "Select");
-            canvas.hint(second, footer + 0.004, 0.040, "← →", "Adjust");
-            canvas.hint(left, lower, 0.040, "Tab", "Page");
-            if menu.page == CAMERA_PAGE {
-                canvas.hint(second, lower, 0.040, "T", "Type");
-            }
+            canvas.hint(left + third + 0.006, footer + 0.004, 0.040, "← →", "Adjust");
+            canvas.hint(left + third * 2.0 + 0.012, footer + 0.004, 0.040, "Tab", "Page");
             if resets {
-                canvas.hint(left, lower + HINT_ROW, 0.052, "Bksp", "Reset");
+                canvas.hint(left, footer + 0.040, 0.052, "Bksp", "Reset");
             }
-            if let Some((row, count)) = menu.position {
-                let text = format!("{row} of {count}");
-                canvas.text(&text, right, lower + HINT_ROW + 0.005, 0.015, MUTED, Align::Right, Weight::Regular);
+            if menu.page == CAMERA_PAGE {
+                canvas.hint(left + third + 0.006, footer + 0.040, 0.040, "T", "Type");
             }
         }
+    }
+
+    // A scroll bar beside a list that doesn't all fit.
+    if let Some((row, count)) = menu.position.filter(|&(_, count)| count > menu.rows.len()) {
+        let (top, track) = (y + ROWS_TOP, cards - ROW_GAP);
+        let thumb = (track * menu.rows.len() as f32 / count.max(1) as f32).min(track);
+        let along = row.saturating_sub(1) as f32 / count.saturating_sub(1).max(1) as f32;
+        let bar = x + WIDTH - 0.009;
+        canvas.fill(bar, top, 0.004, track, 0xFFFFFF10, 0.002);
+        canvas.fill(bar, top + (track - thumb) * along, 0.004, thumb, 0xFF2B1CD0, 0.002);
     }
 
     canvas.shapes

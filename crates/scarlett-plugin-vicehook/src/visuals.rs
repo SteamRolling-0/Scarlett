@@ -130,7 +130,7 @@ pub fn rows() -> Vec<Shown> {
     ITEMS
         .into_iter()
         .map(|item| match item {
-            Item::TakePhoto => ("Take Photo", "Press →".to_owned(), None),
+            Item::TakePhoto => ("Take Photo", "→".to_owned(), None),
             Item::Vehicle => ("Vehicle", if state.hide_vehicle { "Hidden" } else { "Visible" }.to_owned(), None),
             Item::Headlights => (
                 "Headlights",
@@ -147,7 +147,7 @@ pub fn rows() -> Vec<Shown> {
                 let ratio = (steps - range.minimum) as f32 / (range.maximum - range.minimum) as f32;
                 (range.label, value, Some(ratio))
             }
-            Item::ResetAll => ("Reset All", "Press →".to_owned(), None),
+            Item::ResetAll => ("Reset All", "→".to_owned(), None),
         })
         .collect()
 }

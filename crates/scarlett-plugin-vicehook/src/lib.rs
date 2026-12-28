@@ -201,6 +201,8 @@ struct CameraState {
     shot: usize,
     slot: usize,
     typing_title: bool,
+    /// The title before typing began, for Escape.
+    old_title: [u8; persist::TITLE_LENGTH],
     /// The colour wash and edge blur of the marker being shown.
     wash: usize,
     blur: i32,
@@ -540,6 +542,7 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         shot: 0,
         slot: 0,
         typing_title: false,
+        old_title: [0; persist::TITLE_LENGTH],
         wash: 0,
         blur: 0,
         title_opacity: 0.0,
@@ -961,6 +964,7 @@ fn use_editor(camera: &mut CameraState, direction: i32, fresh_right: bool) {
             return;
         }
         Item::Title => {
+            camera.old_title = value.title;
             camera.typing_title = true;
             camera.editing_value = true;
             // Presses made earlier must not appear in the title.
@@ -1042,6 +1046,10 @@ fn type_title(camera: &mut CameraState) {
                 camera.typing_title = false;
                 camera.editing_value = false;
                 camera.enter_guard = ENTER_GUARD_SECONDS;
+                value.set_title(&title);
+                if key == VK_ESCAPE {
+                    value.title = camera.old_title;
+                }
                 save(value);
                 return;
             }
@@ -1382,14 +1390,14 @@ fn draw_settings_menu(camera: &CameraState) {
                 format!("{} · {state}", camera.spot + 1),
                 camera.spot as f32 / (persist::SPOTS - 1) as f32,
             ),
-            action("Save Spot", "Press →"),
-            action("Go to Spot", if filled { "Press →" } else { "Empty" }),
+            action("Save Spot", "→"),
+            action("Go to Spot", if filled { "→" } else { "Empty" }),
             choice(
                 "Hide Character",
                 if camera.player_hidden { "On" } else { "Off" }.to_owned(),
                 if camera.player_hidden { 1.0 } else { 0.0 },
             ),
-            action("Teleport Here", "Press →"),
+            action("Teleport Here", "→"),
         ]
     };
     let path_rows = || -> Vec<menu_ui::Row> {
@@ -1401,7 +1409,7 @@ fn draw_settings_menu(camera: &CameraState) {
         let total = playback::seconds(&value);
         let slider = |label, text: String, ratio| menu_ui::Row { label, value: text, ratio, custom: false, slider: true };
         let action = |label, text: String| menu_ui::Row { label, value: text, ratio: 0.0, custom: false, slider: false };
-        let press = || "Press →".to_owned();
+        let press = || "→".to_owned();
         let on_off = |on: bool| if on { "On" } else { "Off" }.to_owned();
         let with_marker = |text: String| if count == 0 { "No Markers".to_owned() } else { text };
         let ready = || if count < 2 { "Needs 2 Markers".to_owned() } else { press() };
@@ -1412,7 +1420,7 @@ fn draw_settings_menu(camera: &CameraState) {
         };
         let row = |item: &Item| match item {
             Item::Section => action("Section", format!("‹ {} ›", editor::SECTIONS[camera.section].0)),
-            Item::Add => action("Add Marker (M)", format!("{count} / {} →", persist::PATH_POINTS)),
+            Item::Add => action("Add Marker (M)", format!("{count} / {}", persist::PATH_POINTS)),
             Item::Marker => action("Marker", with_marker(format!("{} / {count}", chosen + 1))),
             Item::Timeline => slider(
                 "Timeline",
@@ -1744,8 +1752,16 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     // The guide grid stays off the screen while a path plays or a photo is taken.
     let guides_off = camera.playing.is_some() || photo::busy();
     let editing = camera.menu_open && camera.menu_page == PAGE_PATH && camera.playing.is_none();
-    if camera.playing.is_some() || (editing && editor_item(camera) == editor::Item::Timeline) {
+    let item = editing.then(|| editor_item(camera));
+    if camera.playing.is_some() || item == Some(editor::Item::Timeline) {
         visuals::draw_marker_look(camera.wash, camera.blur);
+    } else if matches!(item, Some(editor::Item::Filter | editor::Item::Blur)) {
+        let value = saved();
+        let count = playback::point_count(&value);
+        if count > 0 {
+            let marker = value.markers[camera.marker.min(count - 1)];
+            visuals::draw_marker_look(marker.wash, marker.blur);
+        }
     }
     visuals::draw(raw_mouse::window_aspect(), guides_off);
     if camera.playing.is_none() {
