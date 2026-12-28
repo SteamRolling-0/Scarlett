@@ -4,6 +4,7 @@
 mod blips;
 mod menu_ui;
 mod persist;
+mod editor;
 mod photo;
 mod playback;
 mod raw_mouse;
@@ -83,7 +84,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 40";
+const BUILD: &str = "build 41";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -139,15 +140,6 @@ const PAGE_VISUALS: usize = 3;
 const PAGE_WORLD: usize = 4;
 /// Settings shown at once on the longer pages, which scroll.
 const VISIBLE_ROWS: usize = 6;
-// Settings on the Path page.
-const ROW_ADD_POINT: usize = 0;
-const ROW_REMOVE_POINT: usize = 1;
-const ROW_CLEAR_PATH: usize = 2;
-const ROW_DURATION: usize = 3;
-const ROW_DELAY: usize = 4;
-const ROW_SMOOTH: usize = 5;
-const ROW_RECORD: usize = 6;
-const ROW_PLAY: usize = 7;
 // Settings on the Camera page.
 const ROW_FOV: usize = 3;
 const ROW_ROLL: usize = 4;
@@ -200,6 +192,14 @@ struct CameraState {
     record_from: Option<f32>,
     /// Seconds spent loading the first view, while it is still loading.
     preload: Option<f32>,
+    /// The marker chosen on the Editor page.
+    marker: usize,
+    /// Seconds into the path shown by the timeline.
+    preview: f32,
+    /// Game speed asked for by the marker being played.
+    game_speed: f32,
+    /// How black a fading path has made the picture.
+    fade: f32,
 }
 
 /// Menu settings and camera spots; read from disk the first time they're needed.
@@ -214,6 +214,8 @@ fn saved() -> persist::Saved {
             boost_multiplier: DEFAULT_BOOST_MULTIPLIER,
             spots: [None; persist::SPOTS],
             path: [None; persist::PATH_POINTS],
+            markers: [persist::Marker::default(); persist::PATH_POINTS],
+            fade: false,
             path_duration: 10.0,
             path_delay: 3.0,
             path_smooth: true,
@@ -520,6 +522,10 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         slowed: false,
         record_from: None,
         preload: None,
+        marker: 0,
+        preview: 0.0,
+        game_speed: 1.0,
+        fade: 0.0,
     });
 
     raw_mouse::set_capture_active(true);
@@ -694,7 +700,7 @@ fn current_view(camera: &CameraState) -> persist::Spot {
 
 /// Starts the camera path, closing the menu so it isn't in the shot.
 fn start_playback(camera: &mut CameraState) {
-    let Some((first, _)) = playback::view_at(&saved(), 0.0) else {
+    let Some(first) = playback::view_at(&saved(), 0.0).map(|moment| moment.view) else {
         vicehook::notify("SCARLETT: Add at least two path points first");
         return;
     };
@@ -702,6 +708,7 @@ fn start_playback(camera: &mut CameraState) {
     camera.menu_open = false;
     camera.editing_value = false;
     camera.playing = Some(0.0);
+    camera.game_speed = 1.0;
     camera.recording_started = false;
     camera.record_from = None;
     STREAMING::NEW_LOAD_SCENE_START_SPHERE(game_vector(first.position), PRELOAD_METRES, 0);
@@ -732,12 +739,30 @@ fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
         }
         None => elapsed,
     };
-    let Some((view, finished)) = playback::view_at(&value, elapsed) else {
+    let Some(moment) = playback::view_at(&value, elapsed) else {
         camera.playing = None;
         return;
     };
-    // Set directly, without the smoothing of manual flight. The curve can bulge
-    // slightly past a point, so pitch is still limited.
+    show_moment(camera, &moment);
+    // The marker's speed starts when the path sets off.
+    camera.game_speed = if elapsed >= value.path_delay { moment.speed } else { 1.0 };
+    camera.fade = moment.fade;
+    let total = playback::seconds(&value);
+    camera.preview = (elapsed - value.path_delay).clamp(0.0, total);
+    let holding_tail = matches!(phase, recorder::Phase::Capturing(_))
+        && elapsed < value.path_delay + total + RECORD_TAIL_SECONDS;
+    camera.playing = (!moment.finished || holding_tail).then_some(elapsed);
+}
+
+/// Puts the camera where the path says. Set directly, without the smoothing of
+/// manual flight.
+fn show_moment(camera: &mut CameraState, moment: &playback::Moment) {
+    let mut view = moment.view;
+    if moment.look_at > 0.0 && camera.player.valid() && ENTITY::DOES_ENTITY_EXIST(camera.player) {
+        let target = world_vector(ENTITY::GET_ENTITY_COORDS(camera.player, true));
+        playback::aim(&mut view, target, moment.look_at);
+    }
+    // The curve can bulge slightly past a point, so pitch is still limited.
     let max_pitch = MAX_PITCH_DEGREES.to_radians();
     let mut orientation = view.orientation;
     orientation.pitch = orientation.pitch.clamp(-max_pitch, max_pitch);
@@ -747,41 +772,81 @@ fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
     camera.fov_degrees = view.fov_degrees.clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
     camera.target_fov_degrees = camera.fov_degrees;
     camera.pose.vertical_fov_radians = camera.fov_degrees.to_radians();
-    let holding_tail = matches!(phase, recorder::Phase::Capturing(_))
-        && elapsed < value.path_delay + value.path_duration + RECORD_TAIL_SECONDS;
-    camera.playing = (!finished || holding_tail).then_some(elapsed);
 }
 
-/// Left or Right on the Path page. Actions run on a fresh press of Right only.
-fn use_path(camera: &mut CameraState, direction: i32, fresh_right: bool) {
+/// Shows the chosen marker's view and moves the timeline to it.
+fn go_to_marker(camera: &mut CameraState, value: &persist::Saved) {
+    if let Some(spot) = value.path.get(camera.marker).copied().flatten() {
+        go_to_spot(camera, spot);
+        camera.preview = playback::point_times(value).get(camera.marker).copied().unwrap_or(0.0);
+    }
+}
+
+/// Left or Right on the Editor page. Actions run on a fresh press of Right only.
+fn use_editor(camera: &mut CameraState, direction: i32, fresh_right: bool) {
     let mut value = saved();
     let count = playback::point_count(&value);
+    camera.marker = camera.marker.min(count.saturating_sub(1));
     let step = direction as f32;
     match camera.selected_setting {
-        ROW_DURATION => {
+        editor::ROW_MARKER => {
+            camera.marker = camera.marker.saturating_add_signed(direction as isize).min(count.saturating_sub(1));
+            go_to_marker(camera, &value);
+            return;
+        }
+        editor::ROW_TIMELINE => {
+            let total = playback::seconds(&value);
+            camera.preview = (camera.preview + step * editor::SCRUB_STEP).clamp(0.0, total);
+            if let Some(moment) = playback::view_at(&value, value.path_delay + camera.preview) {
+                camera.movement = MoveInput::default();
+                show_moment(camera, &moment);
+                // So the jump is not read as speed.
+                camera.previous_position = camera.pose.position;
+            }
+            return;
+        }
+        editor::ROW_DURATION => {
             let (minimum, maximum) = persist::DURATION_LIMITS;
             value.path_duration = (value.path_duration + step).clamp(minimum, maximum);
         }
-        ROW_DELAY => {
+        editor::ROW_DELAY => {
             let (minimum, maximum) = persist::DELAY_LIMITS;
             value.path_delay = (value.path_delay + step).clamp(minimum, maximum);
         }
-        ROW_SMOOTH => value.path_smooth = direction > 0,
-        ROW_RECORD => {
+        editor::ROW_EASE => value.path_smooth = direction > 0,
+        editor::ROW_FADE => value.fade = direction > 0,
+        editor::ROW_VIDEO => {
             value.video = value.video.saturating_add_signed(direction as isize).min(recorder::FORMATS.len());
         }
+        row @ (editor::ROW_LEG_TIME | editor::ROW_BLEND | editor::ROW_SPEED | editor::ROW_LOOK_AT) => {
+            if count == 0 {
+                return;
+            }
+            editor::adjust_marker(&mut value.markers[camera.marker], row, direction);
+        }
         _ if !fresh_right => return,
-        ROW_ADD_POINT => match value.path.get_mut(count) {
-            Some(slot) => *slot = Some(current_view(camera)),
-            None => vicehook::notify("SCARLETT: The path is full"),
-        },
-        ROW_REMOVE_POINT => {
-            if let Some(last) = count.checked_sub(1) {
-                value.path[last] = None;
+        editor::ROW_ADD => {
+            let at = if count == 0 { 0 } else { camera.marker + 1 };
+            if playback::insert(&mut value, at, current_view(camera)) {
+                camera.marker = at;
+            } else {
+                vicehook::notify("SCARLETT: The path is full");
             }
         }
-        ROW_CLEAR_PATH => value.path = [None; persist::PATH_POINTS],
-        ROW_PLAY => {
+        editor::ROW_UPDATE => match value.path.get_mut(camera.marker) {
+            Some(slot @ Some(_)) => *slot = Some(current_view(camera)),
+            _ => vicehook::notify("SCARLETT: Add a marker first"),
+        },
+        editor::ROW_DELETE => {
+            playback::remove(&mut value, camera.marker);
+            camera.marker = camera.marker.min(count.saturating_sub(2));
+        }
+        editor::ROW_CLEAR => {
+            value.path = [None; persist::PATH_POINTS];
+            value.markers = [persist::Marker::default(); persist::PATH_POINTS];
+            camera.marker = 0;
+        }
+        editor::ROW_PLAY => {
             start_playback(camera);
             return;
         }
@@ -794,7 +859,8 @@ fn use_path(camera: &mut CameraState, direction: i32, fresh_right: bool) {
         }
     }
     // Sliders repeat while held, so these are written to disk when the menu closes.
-    let repeating = matches!(camera.selected_setting, ROW_DURATION | ROW_DELAY);
+    let repeating =
+        matches!(camera.selected_setting, editor::ROW_DURATION | editor::ROW_DELAY | editor::ROW_LEG_TIME);
     if repeating {
         keep(value);
     } else {
@@ -875,7 +941,7 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
 fn page_rows(page: usize) -> usize {
     match page {
         PAGE_CAMERA | PAGE_TOOLS => 5,
-        PAGE_PATH => 9,
+        PAGE_PATH => editor::ROWS,
         PAGE_VISUALS => visuals::row_count(),
         _ => world::WEATHER_ROWS + world::TIME_ROWS + world::CROWD_ROWS,
     }
@@ -947,6 +1013,13 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if reset && camera.menu_page == PAGE_CAMERA {
         reset_selected_setting(camera);
     }
+    if reset && camera.menu_page == PAGE_PATH && camera.selected_setting == editor::ROW_LEG_TIME {
+        let mut value = saved();
+        if let Some(marker) = value.markers.get_mut(camera.marker) {
+            marker.leg.seconds = 0.0;
+            save(value);
+        }
+    }
     if reset && camera.menu_page == PAGE_VISUALS {
         visuals::reset(camera.selected_setting);
     }
@@ -981,6 +1054,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
             camera.selected_setting == 0 || camera.selected_setting >= world::WEATHER_ROWS + world::TIME_ROWS
         }
         PAGE_VISUALS => visuals::is_list(camera.selected_setting),
+        PAGE_PATH => editor::is_list(camera.selected_setting),
         _ => false,
     };
     if is_list {
@@ -995,7 +1069,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         match camera.menu_page {
             PAGE_CAMERA => adjust_selected_setting(camera, direction),
             PAGE_TOOLS => use_tool(camera, direction as i32, fresh_right),
-            PAGE_PATH => use_path(camera, direction as i32, fresh_right),
+            PAGE_PATH => use_editor(camera, direction as i32, fresh_right),
             PAGE_VISUALS => {
                 if visuals::adjust(camera.selected_setting, direction as i32, fresh_right) {
                     camera.menu_open = false;
@@ -1093,16 +1167,38 @@ fn draw_settings_menu(camera: &CameraState) {
     let path_rows = || {
         let value = saved();
         let count = playback::point_count(&value);
+        let chosen = camera.marker.min(count.saturating_sub(1));
+        let marker = value.markers[chosen];
+        let total = playback::seconds(&value);
         let slider = |label, text: String, ratio| menu_ui::Row { label, value: text, ratio, custom: false, slider: true };
         let action = |label, text: String| menu_ui::Row { label, value: text, ratio: 0.0, custom: false, slider: false };
         let press = || "Press →".to_owned();
-        let ready = if count < 2 { "Needs 2 Points".to_owned() } else { press() };
+        let on_off = |on: bool| if on { "On" } else { "Off" }.to_owned();
+        let with_marker = |text: String| if count == 0 { "No Markers".to_owned() } else { text };
+        let ready = if count < 2 { "Needs 2 Markers".to_owned() } else { press() };
+        // Time, blend and speed lead to the next marker, so the last has none.
+        let onward = |text: String| {
+            if count > 0 && chosen + 1 == count { "Last Marker".to_owned() } else { with_marker(text) }
+        };
+        let leg = if marker.leg.seconds > 0.0 { format!("{:.1} s", marker.leg.seconds) } else { "Auto".to_owned() };
+        // In the order of the rows in `editor`.
         [
-            action("Add Point", format!("{count} / {} →", persist::PATH_POINTS)),
-            action("Remove Last Point", press()),
-            action("Clear Path", press()),
+            action("Marker", with_marker(format!("{} / {count}", chosen + 1))),
+            action("Add Marker", format!("{count} / {} →", persist::PATH_POINTS)),
+            action("Update Marker", with_marker(press())),
+            action("Delete Marker", with_marker(press())),
+            slider("Time to Next", onward(leg), slider_ratio(marker.leg.seconds, 0.0, 30.0)),
+            action("Blend", onward(editor::blend_name(marker.leg.blend).to_owned())),
+            action("Game Speed", onward(format!("{:.0}%", persist::SPEEDS[marker.speed] * 100.0))),
+            action("Look at Character", with_marker(on_off(marker.look_at))),
             slider(
-                "Duration",
+                "Timeline",
+                format!("{:.1} / {total:.1} s", camera.preview.min(total)),
+                slider_ratio(camera.preview, 0.0, total.max(0.1)),
+            ),
+            action("Play Path (P)", ready.clone()),
+            slider(
+                "Auto Duration",
                 format!("{:.0} s", value.path_duration),
                 slider_ratio(value.path_duration, persist::DURATION_LIMITS.0, 60.0),
             ),
@@ -1111,12 +1207,13 @@ fn draw_settings_menu(camera: &CameraState) {
                 format!("{:.0} s", value.path_delay),
                 slider_ratio(value.path_delay, persist::DELAY_LIMITS.0, persist::DELAY_LIMITS.1),
             ),
-            action("Smooth Start & Stop", if value.path_smooth { "On" } else { "Off" }.to_owned()),
+            action("Smooth Start & Stop", on_off(value.path_smooth)),
+            action("Fade In & Out", on_off(value.fade)),
             action(
                 "Video",
                 value.video.checked_sub(1).map_or("Off", |index| recorder::FORMATS[index].name).to_owned(),
             ),
-            action("Play Path (P)", ready.clone()),
+            action("Clear All Markers", with_marker(press())),
             action("Export to CSV", ready),
         ]
     };
@@ -1143,7 +1240,7 @@ fn draw_settings_menu(camera: &CameraState) {
     // Long lists scroll to keep the selected row in view.
     let mut selected = camera.selected_setting;
     let mut position = None;
-    if matches!(camera.menu_page, PAGE_VISUALS | PAGE_WORLD) {
+    if matches!(camera.menu_page, PAGE_PATH | PAGE_VISUALS | PAGE_WORLD) {
         let count = rows.len();
         let first = first_visible(selected, count, VISIBLE_ROWS);
         position = Some((selected + 1, count));
@@ -1185,20 +1282,22 @@ fn update_recording(camera: &mut CameraState) {
         return;
     };
     let value = saved();
-    let Some(format) = value.video.checked_sub(1) else {
-        return;
-    };
-    if !camera.recording_started && elapsed >= value.path_delay && camera.menu_fade <= 0.0 {
-        camera.recording_started = true;
-        if let Err(reason) = recorder::start(raw_mouse::game_window(), format) {
-            vicehook::notify(&format!("SCARLETT: {reason}"));
+    if let Some(format) = value.video.checked_sub(1) {
+        if !camera.recording_started && elapsed >= value.path_delay && camera.menu_fade <= 0.0 {
+            camera.recording_started = true;
+            if let Err(reason) = recorder::start(raw_mouse::game_window(), format) {
+                vicehook::notify(&format!("SCARLETT: {reason}"));
+            }
         }
     }
-    if recorder::phase() == recorder::Phase::Idle {
-        restore_speed(camera);
-    } else {
-        MISC::SET_TIME_SCALE(recorder::RENDER_SPEED);
+    // A marker's slow motion, slowed again while a video renders.
+    let recording = if recorder::phase() == recorder::Phase::Idle { 1.0 } else { recorder::RENDER_SPEED };
+    let scale = camera.game_speed * recording;
+    if scale < 1.0 {
+        MISC::SET_TIME_SCALE(scale);
         camera.slowed = true;
+    } else {
+        restore_speed(camera);
     }
 }
 
@@ -1208,7 +1307,7 @@ fn stop_preload(camera: &mut CameraState) {
     }
 }
 
-/// Puts the world back to normal speed, if recording slowed it.
+/// Puts the world back to normal speed, if a path or a recording slowed it.
 fn restore_speed(camera: &mut CameraState) {
     if camera.slowed {
         MISC::SET_TIME_SCALE(1.0);
@@ -1384,6 +1483,14 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     // The guide grid stays off the screen while a path plays or a photo is taken.
     let guides_off = camera.playing.is_some() || photo::busy();
     visuals::draw(raw_mouse::window_aspect(), guides_off);
+    if camera.playing.is_none() {
+        camera.fade = 0.0;
+        if camera.menu_open && camera.menu_page == PAGE_PATH {
+            let value = saved();
+            editor::draw_timeline(&playback::point_times(&value), camera.marker, camera.preview);
+        }
+    }
+    editor::draw_fade(camera.fade);
     // Drawn while open and while fading out. The camera stays under control.
     if camera.menu_fade > 0.0 {
         draw_settings_menu(camera);

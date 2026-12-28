@@ -90,9 +90,18 @@ The Tools page saves and returns to five camera spots, hides the character until
 
 ## Camera paths
 
-On the Path page, fly to a view and run **Add Point** (Right), up to 20 times. **Play Path** or **P** closes the menu, waits on the first point for the start delay, then glides through the points over the chosen duration. P or Num Enter stops it. The path is saved with the other settings.
+On the **Editor** page, fly to a view and run **Add Marker** (Right), up to 20 times. **Play Path** or **P** closes the menu, waits on the first marker for the start delay, then moves through them. P or Num Enter stops it. Markers are saved with the other settings.
 
 **Export to CSV** writes `%APPDATA%\Scarlett\camera_path.csv` at 30 rows per second: position in game coordinates (Z up), pitch, roll and yaw in degrees, and field of view. With **Video** set to a size and frame rate, playing the path also saves `%USERPROFILE%\Videos\Scarlett\scarlett_<date>_<time>.mp4` (H.264, no sound), from the end of the start delay until the path finishes or is stopped. While recording, the game and camera run at quarter speed and the video is timed to play at normal speed, so a 10-second path takes 40 seconds. A size above the monitor's resolution is recorded at the monitor's. The first captured frame is also saved as a `.bmp` beside the video. It copies the whole monitor the game is on, so use borderless mode and keep the game in front; anything drawn over it, such as other overlays, is recorded too. Closing the game mid-recording leaves an unplayable file. Playback has not yet been confirmed in game.
+
+## Editor
+
+The **Editor** page works like the camera side of GTA V's Rockstar Editor. It films the live game: it cannot record gameplay and replay it, add music, or join clips.
+
+- **Add Marker** puts the current view after the chosen marker. **Marker** steps between them, **Update Marker** replaces the chosen one with the current view, and **Delete Marker** removes it.
+- Each marker has its own **Time to Next** (Auto shares out **Auto Duration**; Backspace returns to Auto), **Blend** (Smooth, Linear or Cut), **Game Speed** (slow motion until the next marker; camera timing is unchanged) and **Look at Character**.
+- **Timeline** scrubs through the path. The bar along the bottom shows the markers, the chosen one in red.
+- **Fade In & Out** fades from and to black. **Video**, **Play Path (P)** and **Export to CSV** are as before. The CSV does not include Look at Character.
 
 ## Photo
 

@@ -1,10 +1,15 @@
 //! Plays the saved camera path, and writes it out for other programs.
 
-use crate::persist::{self, Saved, Spot};
-use scarlett_camera::path::{ease_in_out, Path};
+use crate::persist::{self, Marker, Saved, Spot};
+use scarlett_camera::path::{Leg, Path};
+use scarlett_core::Vec3;
 use std::path::PathBuf;
 
 const EXPORT_FRAMES_PER_SECOND: f32 = 30.0;
+/// Length of the fade at each end.
+const FADE_SECONDS: f32 = 1.0;
+/// Height above the character's position to aim at.
+const AIM_HEIGHT: f32 = 0.6;
 
 pub fn point_count(saved: &Saved) -> usize {
     saved.path.iter().take_while(|point| point.is_some()).count()
@@ -12,25 +17,106 @@ pub fn point_count(saved: &Saved) -> usize {
 
 fn build(saved: &Saved) -> Option<Path> {
     let points: Vec<Spot> = saved.path.iter().map_while(|point| *point).collect();
-    Path::new(&points)
+    let legs: Vec<Leg> = saved.markers.iter().map(|marker| marker.leg).collect();
+    Path::new(&points, &legs, saved.path_duration, saved.path_smooth)
 }
 
-/// The view `elapsed` seconds after Play, and whether the path has finished.
-/// The camera waits on the first point for the start delay.
-pub fn view_at(saved: &Saved, elapsed: f32) -> Option<(Spot, bool)> {
+/// How long the path itself takes, without the start delay.
+pub fn seconds(saved: &Saved) -> f32 {
+    build(saved).map_or(0.0, |path| path.seconds())
+}
+
+/// When each point is reached, for drawing the timeline.
+pub fn point_times(saved: &Saved) -> Vec<f32> {
+    build(saved).map_or_else(Vec::new, |path| (0..point_count(saved)).map(|index| path.time_of(index)).collect())
+}
+
+/// One moment of the path.
+pub struct Moment {
+    pub view: Spot,
+    /// Game speed here.
+    pub speed: f32,
+    /// How much the camera should turn to the character, from 0 to 1.
+    pub look_at: f32,
+    /// How black the picture is, from 0 to 1.
+    pub fade: f32,
+    pub finished: bool,
+}
+
+/// The path `elapsed` seconds after Play. The camera waits on the first point
+/// for the start delay.
+pub fn view_at(saved: &Saved, elapsed: f32) -> Option<Moment> {
     let path = build(saved)?;
-    let progress = ((elapsed - saved.path_delay) / saved.path_duration).clamp(0.0, 1.0);
-    let eased = if saved.path_smooth { ease_in_out(progress) } else { progress };
-    Some((path.sample(eased), progress >= 1.0))
+    let total = path.seconds();
+    let into = (elapsed - saved.path_delay).clamp(0.0, total);
+    let sample = path.sample(into);
+    let marker = saved.markers[sample.leg];
+    let next = saved.markers[sample.leg + 1];
+    let weight = |marker: Marker| f32::from(u8::from(marker.look_at));
+    // Eases from one marker's choice to the next, except across a cut.
+    let eased = sample.along * sample.along * (3.0 - 2.0 * sample.along);
+    let towards = if marker.leg.blend == scarlett_camera::path::Blend::Cut { 0.0 } else { eased };
+    let fade = if saved.fade {
+        let fade_time = FADE_SECONDS.min(total / 2.0);
+        (1.0 - into.min(total - into) / fade_time).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(Moment {
+        view: sample.view,
+        speed: persist::SPEEDS[marker.speed.min(persist::SPEEDS.len() - 1)],
+        look_at: weight(marker) + (weight(next) - weight(marker)) * towards,
+        fade,
+        finished: elapsed - saved.path_delay >= total,
+    })
+}
+
+/// Turns `view` towards `target` by `amount`, from 0 to 1.
+pub fn aim(view: &mut Spot, target: Vec3, amount: f32) {
+    let (dx, dy) = (target.x - view.position.x, target.y - view.position.y);
+    let dz = target.z + AIM_HEIGHT - view.position.z;
+    if amount <= 0.0 || dx.hypot(dy) < 0.01 {
+        return;
+    }
+    let yaw = (-dx).atan2(dy);
+    let pitch = dz.atan2(dx.hypot(dy));
+    let turn = (yaw - view.orientation.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    view.orientation.yaw += turn * amount;
+    view.orientation.pitch += (pitch - view.orientation.pitch) * amount;
+}
+
+/// Puts a point before position `at`, moving later ones along. False when full.
+pub fn insert(saved: &mut Saved, at: usize, view: Spot) -> bool {
+    let count = point_count(saved);
+    if count >= persist::PATH_POINTS {
+        return false;
+    }
+    let at = at.min(count);
+    saved.path[at..].rotate_right(1);
+    saved.markers[at..].rotate_right(1);
+    saved.path[at] = Some(view);
+    saved.markers[at] = Marker::default();
+    true
+}
+
+pub fn remove(saved: &mut Saved, at: usize) {
+    if at >= point_count(saved) {
+        return;
+    }
+    saved.path[at..].rotate_left(1);
+    saved.markers[at..].rotate_left(1);
+    saved.path[persist::PATH_POINTS - 1] = None;
+    saved.markers[persist::PATH_POINTS - 1] = Marker::default();
 }
 
 /// One line per frame. Positions are game coordinates (Z up), angles are degrees.
 fn csv(saved: &Saved) -> Option<String> {
     let mut text = String::from("frame,seconds,x,y,z,pitch,roll,yaw,fov\n");
-    let frames = (saved.path_duration * EXPORT_FRAMES_PER_SECOND).round() as u32;
+    let frames = (seconds(saved) * EXPORT_FRAMES_PER_SECOND).round() as u32;
     for frame in 0..=frames {
         let seconds = frame as f32 / EXPORT_FRAMES_PER_SECOND;
-        let (view, _) = view_at(saved, saved.path_delay + seconds)?;
+        let view = view_at(saved, saved.path_delay + seconds)?.view;
         let (p, o) = (view.position, view.orientation);
         text += &format!(
             "{frame},{seconds:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3}\n",
@@ -79,6 +165,8 @@ mod tests {
             boost_multiplier: 3.0,
             spots: [None; persist::SPOTS],
             path,
+            markers: [Marker::default(); persist::PATH_POINTS],
+            fade: false,
             path_duration: 10.0,
             path_delay: 3.0,
             path_smooth: false,
@@ -90,9 +178,31 @@ mod tests {
     fn waits_then_plays_then_finishes() {
         let saved = saved();
         let at = |elapsed| view_at(&saved, elapsed).expect("two points");
-        assert_eq!((at(2.0).0.position.x, at(2.0).1), (0.0, false));
-        assert!((at(8.0).0.position.x - 50.0).abs() < 1e-3);
-        assert!(at(13.0).1);
+        assert_eq!((at(2.0).view.position.x, at(2.0).finished), (0.0, false));
+        assert!((at(8.0).view.position.x - 50.0).abs() < 1e-3);
+        assert!(at(13.0).finished);
+    }
+
+    #[test]
+    fn markers_stay_with_their_points() {
+        let mut saved = saved();
+        saved.markers[1].speed = 2;
+        let first = saved.path[0].expect("two points");
+        assert!(insert(&mut saved, 1, first));
+        assert_eq!((point_count(&saved), saved.markers[1].speed, saved.markers[2].speed), (3, 0, 2));
+        remove(&mut saved, 0);
+        assert_eq!((point_count(&saved), saved.markers[1].speed), (2, 2));
+    }
+
+    #[test]
+    fn aims_at_a_target_and_fades_at_both_ends() {
+        let mut value = saved();
+        let mut view = value.path[0].expect("two points");
+        aim(&mut view, Vec3 { x: 10.0, y: 0.0, z: -AIM_HEIGHT }, 1.0);
+        assert!((view.orientation.yaw + std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        value.fade = true;
+        let fade = |elapsed| view_at(&value, elapsed).expect("two points").fade;
+        assert_eq!((fade(3.0), fade(8.0), fade(13.0)), (1.0, 0.0, 1.0));
     }
 
     #[test]
