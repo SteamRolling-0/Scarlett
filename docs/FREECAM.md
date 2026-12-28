@@ -94,6 +94,10 @@ On the **Editor** page, fly to a view and run **Add Marker** (Right), up to 20 t
 
 **Export to CSV** writes `%APPDATA%\Scarlett\camera_path.csv` at 30 rows per second: position in game coordinates (Z up), pitch, roll and yaw in degrees, and field of view. With **Video** set to a size and frame rate, playing the path also saves `%USERPROFILE%\Videos\Scarlett\scarlett_<date>_<time>.mp4` (H.264, no sound), from the end of the start delay until the path finishes or is stopped. While recording, the game and camera run at quarter speed and the video is timed to play at normal speed, so a 10-second path takes 40 seconds. A size above the monitor's resolution is recorded at the monitor's. The first captured frame is also saved as a `.bmp` beside the video. It copies the whole monitor the game is on, so use borderless mode and keep the game in front; anything drawn over it, such as other overlays, is recorded too. Closing the game mid-recording leaves an unplayable file. Playback has not yet been confirmed in game.
 
+## Quick keys
+
+**H** shows the list of controls on screen. **F** freezes or unfreezes the world (the **Tools** page also offers slow speeds), **K** takes a photo, **-** and **=** change camera speed, and holding **Alt** moves and looks at a quarter of the speed. **Return to Character** on the Tools page brings the camera back.
+
 ## Editor
 
 The **Editor** page works like the camera side of GTA V's Rockstar Editor. It films the live game: it cannot record gameplay and replay it, add music, or join recorded clips.

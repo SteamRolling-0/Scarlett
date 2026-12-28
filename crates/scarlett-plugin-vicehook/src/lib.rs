@@ -4,6 +4,7 @@
 mod blips;
 mod menu_ui;
 mod persist;
+mod controls;
 mod editor;
 mod shots;
 mod photo;
@@ -34,6 +35,19 @@ const VK_D: u32 = 0x44;
 const VK_E: u32 = 0x45;
 const VK_P: u32 = 0x50;
 const VK_M: u32 = 0x4D;
+const VK_F: u32 = 0x46;
+const VK_H: u32 = 0x48;
+const VK_K: u32 = 0x4B;
+/// Either Alt key.
+const VK_MENU: u32 = 0x12;
+const VK_OEM_PLUS: u32 = 0xBB;
+/// Keys that act at once while flying.
+const FLY_HOTKEYS: [u32; 8] = [VK_F, VK_H, VK_K, VK_OEM_PLUS, VK_OEM_MINUS, VK_M, VK_OEM_4, VK_OEM_6];
+/// World speeds on the Tools page; the last holds everything still.
+const WORLD_SPEEDS: [(&str, f32); 6] =
+    [("Normal", 1.0), ("50%", 0.5), ("25%", 0.25), ("10%", 0.1), ("5%", 0.05), ("Frozen", 0.0)];
+/// How much Alt slows moving and looking.
+const PRECISION_SCALE: f32 = 0.25;
 const VK_OEM_4: u32 = 0xDB;
 const VK_OEM_6: u32 = 0xDD;
 const VK_Q: u32 = 0x51;
@@ -58,10 +72,11 @@ const MENU_INPUT_KEYS: [u32; 28] = [
     VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, VK_TAB,
     VK_OEM_MINUS, VK_SUBTRACT,
 ];
-const CAMERA_CONTROL_KEYS: [u32; 23] = [
+const CAMERA_CONTROL_KEYS: [u32; 29] = [
     VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
     VK_A, VK_C, VK_D, VK_E, VK_Q, VK_R, VK_S, VK_W, VK_Z,
     VK_NUMPAD_DECIMAL, VK_DELETE, VK_RETURN, VK_P, VK_M, VK_OEM_4, VK_OEM_6,
+    VK_MENU, VK_F, VK_K, VK_H, VK_OEM_PLUS, VK_OEM_MINUS,
 ];
 const ROT_ORDER_YXZ: i32 = 2;
 // Typed values may go past the sliders, but only this far.
@@ -88,7 +103,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 42";
+const BUILD: &str = "build 43";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -152,6 +167,8 @@ const ROW_SPOT: usize = 0;
 const ROW_SAVE_SPOT: usize = 1;
 const ROW_GO_TO_SPOT: usize = 2;
 const ROW_HIDE: usize = 3;
+const ROW_WORLD_SPEED: usize = 5;
+const ROW_TO_CHARACTER: usize = 6;
 const FOV_SPEED_DEGREES: f32 = 35.0;
 
 
@@ -207,6 +224,9 @@ struct CameraState {
     wash: usize,
     blur: i32,
     title_opacity: f32,
+    /// Position in `WORLD_SPEEDS`.
+    world_speed: usize,
+    show_controls: bool,
     /// The marker chosen on the Editor page.
     marker: usize,
     /// Seconds into the path shown by the timeline.
@@ -546,6 +566,8 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         wash: 0,
         blur: 0,
         title_opacity: 0.0,
+        world_speed: 0,
+        show_controls: false,
         marker: 0,
         preview: 0.0,
         game_speed: 1.0,
@@ -555,6 +577,9 @@ fn enable_freecam(state: &mut Option<CameraState>) {
     raw_mouse::set_capture_active(true);
     // A P pressed before freecam was on must not start the path now.
     let _ = vicehook::key_pressed(VK_P);
+    for key in FLY_HOTKEYS {
+        let _ = vicehook::key_pressed(key);
+    }
     set_player_control_enabled(false);
 
     // Block input on the same tick as activation; do not leave a one-frame
@@ -696,7 +721,12 @@ fn use_tool(camera: &mut CameraState, direction: i32, fresh_right: bool) {
             camera.player_hidden = direction > 0;
             ENTITY::SET_ENTITY_VISIBLE(camera.player, !camera.player_hidden);
         }
+        ROW_WORLD_SPEED => {
+            camera.world_speed =
+                camera.world_speed.saturating_add_signed(direction as isize).min(WORLD_SPEEDS.len() - 1);
+        }
         _ if !fresh_right => {}
+        ROW_TO_CHARACTER => go_to_character(camera),
         ROW_SAVE_SPOT => {
             let mut value = saved();
             value.spots[camera.spot] = Some(current_view(camera));
@@ -719,6 +749,69 @@ fn current_view(camera: &CameraState) -> persist::Spot {
         position: camera.pose.position,
         orientation: camera.target_orientation,
         fov_degrees: camera.target_fov_degrees,
+    }
+}
+
+/// Brings the camera back to a few metres behind the character, facing them.
+fn go_to_character(camera: &mut CameraState) {
+    if !camera.player.valid() || !ENTITY::DOES_ENTITY_EXIST(camera.player) {
+        return;
+    }
+    let character = world_vector(ENTITY::GET_ENTITY_COORDS(camera.player, true));
+    let yaw = camera.target_orientation.yaw;
+    let mut view = current_view(camera);
+    view.position = Vec3 { x: character.x + yaw.sin() * 5.0, y: character.y - yaw.cos() * 5.0, z: character.z + 1.5 };
+    view.orientation.roll = 0.0;
+    playback::aim(&mut view, character, 1.0);
+    go_to_spot(camera, view);
+}
+
+/// The one-press keys. Left alone while a title is being typed, so the letters
+/// reach the title.
+fn fly_hotkeys(camera: &mut CameraState) {
+    if camera.typing_title {
+        return;
+    }
+    let pressed = [VK_F, VK_H, VK_K, VK_OEM_PLUS, VK_OEM_MINUS].map(|key| {
+        // Not read while a number is typed, where minus belongs to the number.
+        !(camera.editing_value && key == VK_OEM_MINUS) && vicehook::key_pressed(key)
+    });
+    if camera.editing_value {
+        return;
+    }
+    let [freeze, help, photograph, faster, slower] = pressed;
+    if freeze {
+        camera.world_speed = if camera.world_speed == 0 { WORLD_SPEEDS.len() - 1 } else { 0 };
+    }
+    if help {
+        camera.show_controls = !camera.show_controls;
+    }
+    if photograph && camera.playing.is_none() {
+        camera.menu_open = false;
+        photo::request();
+    }
+    if faster != slower {
+        let factor = if faster { 1.25 } else { 0.8 };
+        camera.move_speed = (camera.move_speed * factor).clamp(MIN_MOVE_SPEED, MAX_MOVE_SPEED);
+        vicehook::notify(&format!("SCARLETT: Speed {:.1} m/s", camera.move_speed));
+    }
+}
+
+/// Slows or freezes the world: the Tools setting, and while a shot plays the
+/// marker's speed and the slow motion that video rendering needs.
+fn update_speed(camera: &mut CameraState) {
+    let mut scale = WORLD_SPEEDS[camera.world_speed].1;
+    if camera.playing.is_some() {
+        scale *= camera.game_speed;
+        if recorder::phase() != recorder::Phase::Idle {
+            scale *= recorder::RENDER_SPEED;
+        }
+    }
+    if scale < 1.0 {
+        MISC::SET_TIME_SCALE(scale);
+        camera.slowed = true;
+    } else {
+        restore_speed(camera);
     }
 }
 
@@ -1173,7 +1266,8 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
 fn page_rows(page: usize, section: usize) -> usize {
     match page {
         PAGE_PATH => editor::items(section).len(),
-        PAGE_CAMERA | PAGE_TOOLS => 5,
+        PAGE_CAMERA => 5,
+        PAGE_TOOLS => 7,
         PAGE_VISUALS => visuals::row_count(),
         _ => world::WEATHER_ROWS + world::TIME_ROWS + world::CROWD_ROWS,
     }
@@ -1285,7 +1379,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     let direction = f32::from(i8::from(increase) - i8::from(decrease));
     // Step through long lists slowly enough to see each choice.
     let is_list = match camera.menu_page {
-        PAGE_TOOLS => camera.selected_setting == 0,
+        PAGE_TOOLS => matches!(camera.selected_setting, ROW_SPOT | ROW_WORLD_SPEED),
         PAGE_WORLD => {
             camera.selected_setting == 0 || camera.selected_setting >= world::WEATHER_ROWS + world::TIME_ROWS
         }
@@ -1398,6 +1492,12 @@ fn draw_settings_menu(camera: &CameraState) {
                 if camera.player_hidden { 1.0 } else { 0.0 },
             ),
             action("Teleport Here", "→"),
+            choice(
+                "World Speed (F)",
+                WORLD_SPEEDS[camera.world_speed].0.to_owned(),
+                camera.world_speed as f32 / (WORLD_SPEEDS.len() - 1) as f32,
+            ),
+            action("Return to Character", "→"),
         ]
     };
     let path_rows = || -> Vec<menu_ui::Row> {
@@ -1501,7 +1601,7 @@ fn draw_settings_menu(camera: &CameraState) {
     // Long lists scroll to keep the selected row in view.
     let mut selected = camera.selected_setting;
     let mut position = None;
-    if matches!(camera.menu_page, PAGE_PATH | PAGE_VISUALS | PAGE_WORLD) {
+    if camera.menu_page != PAGE_CAMERA {
         let count = rows.len();
         let first = first_visible(selected, count, VISIBLE_ROWS);
         position = Some((selected + 1, count));
@@ -1545,7 +1645,6 @@ fn update_recording(camera: &mut CameraState) {
     let Some(elapsed) = camera.playing else {
         recorder::stop();
         stop_preload(camera);
-        restore_speed(camera);
         return;
     };
     let value = saved();
@@ -1556,15 +1655,6 @@ fn update_recording(camera: &mut CameraState) {
                 vicehook::notify(&format!("SCARLETT: {reason}"));
             }
         }
-    }
-    // A marker's slow motion, slowed again while a video renders.
-    let recording = if recorder::phase() == recorder::Phase::Idle { 1.0 } else { recorder::RENDER_SPEED };
-    let scale = camera.game_speed * recording;
-    if scale < 1.0 {
-        MISC::SET_TIME_SCALE(scale);
-        camera.slowed = true;
-    } else {
-        restore_speed(camera);
     }
 }
 
@@ -1603,8 +1693,9 @@ fn fly(camera: &mut CameraState, (mouse_x, mouse_y): (i32, i32), delta_seconds: 
     // Input changes the targets; the rendered pose eases toward them below.
     // With the menu open the arrow keys belong to it.
     let arrows = !camera.menu_open;
+    let precision = if vicehook::key_down(VK_MENU) { PRECISION_SCALE } else { 1.0 };
     let target = &mut camera.target_orientation;
-    let look_step = LOOK_SPEED_DEGREES.to_radians() * delta_seconds;
+    let look_step = LOOK_SPEED_DEGREES.to_radians() * delta_seconds * precision;
     if arrows && vicehook::key_down(VK_UP) {
         target.pitch += look_step;
     }
@@ -1624,9 +1715,9 @@ fn fly(camera: &mut CameraState, (mouse_x, mouse_y): (i32, i32), delta_seconds: 
     } else {
         stick_to_radians(read_look_input(), delta_seconds, camera.look_sensitivity)
     };
-    apply_look(target, yaw_delta, pitch_delta);
+    apply_look(target, yaw_delta * precision, pitch_delta * precision);
 
-    let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds;
+    let roll_step = ROLL_SPEED_DEGREES.to_radians() * delta_seconds * precision;
     if vicehook::key_down(VK_Q) {
         target.roll -= roll_step;
     }
@@ -1662,7 +1753,7 @@ fn fly(camera: &mut CameraState, (mouse_x, mouse_y): (i32, i32), delta_seconds: 
         right: glide(camera.movement.right, key_axis(VK_D, VK_A)),
         up: glide(camera.movement.up, key_axis(VK_SPACE, VK_CONTROL)),
     };
-    camera.speed = glide(camera.speed, camera.move_speed * boost);
+    camera.speed = glide(camera.speed, camera.move_speed * boost * precision);
     translate_local(&mut camera.pose, camera.movement, camera.speed, delta_seconds);
 
     let fov_step = FOV_SPEED_DEGREES * delta_seconds;
@@ -1744,6 +1835,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
             save_settings(camera);
         }
     }
+    fly_hotkeys(camera);
     camera.menu_fade = menu_ui::step_fade(camera.menu_fade, camera.menu_open, delta_seconds);
     if camera.menu_open {
         update_settings_menu(camera, delta_seconds);
@@ -1772,6 +1864,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     }
     editor::draw_title(saved().title_text(), camera.title_opacity);
     editor::draw_fade(camera.fade);
+    if camera.show_controls && camera.playing.is_none() && !photo::busy() {
+        controls::draw(raw_mouse::window_aspect());
+    }
     // Drawn while open and while fading out. The camera stays under control.
     if camera.menu_fade > 0.0 {
         draw_settings_menu(camera);
@@ -1793,6 +1888,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         None => fly(camera, mouse, delta_seconds),
     }
     update_recording(camera);
+    update_speed(camera);
     update_photo(camera);
 
     let position = camera.pose.position;
