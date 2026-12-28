@@ -111,23 +111,30 @@ fn scene() -> MutexGuard<'static, Scene> {
     SCENE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Forgets anything the game has removed, so it no longer counts to the limit.
+fn prune(scene: &mut Scene) {
+    scene.placed.retain(|&(_, entity)| ENTITY::DOES_ENTITY_EXIST(entity));
+}
+
 /// A row for the menu: (label, value).
 pub fn rows() -> Vec<(&'static str, String)> {
-    let scene = scene();
+    let mut scene = scene();
+    prune(&mut scene);
     let count = |vehicle| scene.placed.iter().filter(|placed| placed.0 == vehicle).count();
     let on_off = |on: bool| if on { "On" } else { "Off" }.to_owned();
+    let pick = |name: &str| format!("‹ {name} ›");
     vec![
-        ("Actor", ACTORS[scene.actor].0.to_owned()),
-        ("Actor Action", ACTIONS[scene.action].0.to_owned()),
+        ("Actor", pick(ACTORS[scene.actor].0)),
+        ("Actor Action", pick(ACTIONS[scene.action].0)),
         ("Place Actor", format!("{} / {MOST_ACTORS}", count(false))),
-        ("Vehicle", VEHICLES[scene.vehicle].0.to_owned()),
+        ("Vehicle", pick(VEHICLES[scene.vehicle].0)),
         ("Place Vehicle", format!("{} / {MOST_VEHICLES}", count(true))),
         ("Remove Last", "→".to_owned()),
         ("Remove All", "→".to_owned()),
-        ("My Character", ACTIONS[scene.own_action].0.to_owned()),
+        ("My Character", pick(ACTIONS[scene.own_action].0)),
         ("Invincible", on_off(scene.invincible)),
         ("No Police", on_off(scene.no_police)),
-        ("Gravity", GRAVITY[scene.gravity].to_owned()),
+        ("Gravity", pick(GRAVITY[scene.gravity])),
     ]
 }
 
@@ -183,25 +190,35 @@ fn spot_ahead(camera: Vector3, yaw: f32) -> Option<Vector3> {
 /// Left or Right on a row. Actions run on a fresh press of Right only.
 pub fn adjust(row: usize, direction: i32, fresh_right: bool, player: Entity, camera: Vector3, yaw: f32) {
     let mut scene = scene();
+    prune(&mut scene);
     let step = |current: usize, count: usize| current.saturating_add_signed(direction as isize).min(count - 1);
     match row {
         ROW_ACTOR => scene.actor = step(scene.actor, ACTORS.len()),
         ROW_VEHICLE => scene.vehicle = step(scene.vehicle, VEHICLES.len()),
+        // At either end of a list, a held key must not restart the pose.
         ROW_ACTION => {
-            scene.action = step(scene.action, ACTIONS.len());
-            if let Some(&(_, actor)) = scene.placed.iter().rev().find(|placed| !placed.0) {
-                perform(actor, ACTIONS[scene.action].1);
+            let action = step(scene.action, ACTIONS.len());
+            if action != scene.action {
+                scene.action = action;
+                if let Some(&(_, actor)) = scene.placed.iter().rev().find(|placed| !placed.0) {
+                    perform(actor, ACTIONS[action].1);
+                }
             }
         }
         ROW_OWN_ACTION => {
-            scene.own_action = step(scene.own_action, ACTIONS.len());
-            perform(player, ACTIONS[scene.own_action].1);
+            let action = step(scene.own_action, ACTIONS.len());
+            if action != scene.own_action {
+                scene.own_action = action;
+                perform(player, ACTIONS[action].1);
+            }
         }
-        ROW_INVINCIBLE => {
+        // Rules are only touched when they change, so "Off" leaves alone
+        // whatever the game itself has set.
+        ROW_INVINCIBLE if scene.invincible != (direction > 0) => {
             scene.invincible = direction > 0;
             ENTITY::SET_ENTITY_INVINCIBLE(player, scene.invincible);
         }
-        ROW_NO_POLICE => {
+        ROW_NO_POLICE if scene.no_police != (direction > 0) => {
             scene.no_police = direction > 0;
             if scene.no_police {
                 PLAYER::CLEAR_PLAYER_WANTED_LEVEL(player);
@@ -211,8 +228,11 @@ pub fn adjust(row: usize, direction: i32, fresh_right: bool, player: Entity, cam
             }
         }
         ROW_GRAVITY => {
-            scene.gravity = step(scene.gravity, GRAVITY.len());
-            MISC::SET_GRAVITY_LEVEL(scene.gravity as i32);
+            let gravity = step(scene.gravity, GRAVITY.len());
+            if gravity != scene.gravity {
+                scene.gravity = gravity;
+                MISC::SET_GRAVITY_LEVEL(gravity as i32);
+            }
         }
         _ if !fresh_right => {}
         ROW_PLACE_ACTOR | ROW_PLACE_VEHICLE => {

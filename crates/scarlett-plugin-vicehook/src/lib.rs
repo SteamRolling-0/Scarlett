@@ -104,7 +104,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 44";
+const BUILD: &str = "build 45";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -1189,10 +1189,10 @@ fn draw_editor_guides(camera: &CameraState) {
         fov_degrees: camera.fov_degrees,
     };
     let places: Vec<_> = value.path.iter().map_while(|point| *point).map(|point| shots::project(view, point.position, aspect)).collect();
-    let route: Vec<_> =
-        playback::route(&value, 80).into_iter().map(|point| shots::project(view, point, aspect)).collect();
+    let (route, times) = playback::overview(&value, 80);
+    let route: Vec<_> = route.into_iter().map(|point| shots::project(view, point, aspect)).collect();
     editor::draw_in_world(&places, &route, camera.marker, aspect);
-    editor::draw_timeline(&playback::point_times(&value), camera.marker, camera.preview);
+    editor::draw_timeline(&times, camera.marker, camera.preview);
 }
 
 /// Whether an arrow should step this tick: once when pressed, then repeatedly
@@ -1523,6 +1523,7 @@ fn draw_settings_menu(camera: &CameraState) {
         let action = |label, text: String| menu_ui::Row { label, value: text, ratio: 0.0, custom: false, slider: false };
         let press = || "→".to_owned();
         let on_off = |on: bool| if on { "On" } else { "Off" }.to_owned();
+        let pick = |text: &str| format!("‹ {text} ›");
         let with_marker = |text: String| if count == 0 { "No Markers".to_owned() } else { text };
         let ready = || if count < 2 { "Needs 2 Markers".to_owned() } else { press() };
         // Time, blend, speed, shake and looks apply from a marker to the next,
@@ -1531,9 +1532,9 @@ fn draw_settings_menu(camera: &CameraState) {
             if count > 0 && chosen + 1 == count { "Last Marker".to_owned() } else { with_marker(text) }
         };
         let row = |item: &Item| match item {
-            Item::Section => action("Section", format!("‹ {} ›", editor::SECTIONS[camera.section].0)),
+            Item::Section => action("Section", pick(editor::SECTIONS[camera.section].0)),
             Item::Add => action("Add Marker (M)", format!("{count} / {}", persist::PATH_POINTS)),
-            Item::Marker => action("Marker", with_marker(format!("{} / {count}", chosen + 1))),
+            Item::Marker => action("Marker", with_marker(pick(&format!("{} / {count}", chosen + 1)))),
             Item::Timeline => slider(
                 "Timeline",
                 format!("{:.1} / {total:.1} s", camera.preview.min(total)),
@@ -1551,13 +1552,13 @@ fn draw_settings_menu(camera: &CameraState) {
                 };
                 slider("Time to Next", onward(time), slider_ratio(marker.leg.seconds, 0.0, 30.0))
             }
-            Item::Blend => action("Transition", onward(editor::blend_name(marker.leg.blend).to_owned())),
-            Item::Speed => action("Game Speed", onward(format!("{:.0}%", persist::SPEEDS[marker.speed] * 100.0))),
+            Item::Blend => action("Transition", onward(pick(editor::blend_name(marker.leg.blend)))),
+            Item::Speed => action("Game Speed", onward(pick(&format!("{:.0}%", persist::SPEEDS[marker.speed] * 100.0)))),
             Item::LookAt => action("Look at Character", with_marker(on_off(marker.look_at))),
-            Item::Shake => action("Camera Shake", onward(persist::SHAKES[marker.shake].0.to_owned())),
-            Item::Filter => action("Filter", onward(visuals::wash_name(marker.wash).to_owned())),
+            Item::Shake => action("Camera Shake", onward(pick(persist::SHAKES[marker.shake].0))),
+            Item::Filter => action("Filter", onward(pick(visuals::wash_name(marker.wash)))),
             Item::Blur => slider("Edge Blur", onward(marker.blur.to_string()), marker.blur as f32 / 10.0),
-            Item::Shot => action("Quick Shot", format!("‹ {} ›", shots::NAMES[camera.shot])),
+            Item::Shot => action("Quick Shot", pick(shots::NAMES[camera.shot])),
             Item::CreateShot => action("Create Shot", press()),
             Item::Duration => slider(
                 "Auto Duration",
@@ -1577,11 +1578,11 @@ fn draw_settings_menu(camera: &CameraState) {
             }
             Item::Video => action(
                 "Video",
-                value.video.checked_sub(1).map_or("Off", |index| recorder::FORMATS[index].name).to_owned(),
+                pick(value.video.checked_sub(1).map_or("Off", |index| recorder::FORMATS[index].name)),
             ),
             Item::Slot => {
                 let state = if persist::has_project(camera.slot) { "Saved" } else { "Empty" };
-                action("Project Slot", format!("{} · {state}", camera.slot + 1))
+                action("Project Slot", pick(&format!("{} · {state}", camera.slot + 1)))
             }
             Item::SaveProject => action("Save Project", press()),
             Item::LoadProject => action("Load Project", press()),
@@ -1624,13 +1625,13 @@ fn draw_settings_menu(camera: &CameraState) {
         selected -= first;
         rows = rows.into_iter().skip(first).take(VISIBLE_ROWS).collect();
     }
-    let title = saved();
+    let title = camera.typing_title.then(saved);
     let menu = menu_ui::Menu {
         rows,
         page: camera.menu_page,
         selected,
         position,
-        typing: if camera.typing_title {
+        typing: if let Some(title) = &title {
             Some(title.title_text())
         } else {
             camera
@@ -1882,7 +1883,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     if editing && !photo::busy() {
         draw_editor_guides(camera);
     }
-    editor::draw_title(saved().title_text(), camera.title_opacity);
+    if camera.title_opacity > 0.0 {
+        editor::draw_title(saved().title_text(), camera.title_opacity);
+    }
     editor::draw_fade(camera.fade);
     if camera.show_controls && camera.playing.is_none() && !photo::busy() {
         controls::draw(raw_mouse::window_aspect());

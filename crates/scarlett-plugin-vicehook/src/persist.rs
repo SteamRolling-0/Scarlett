@@ -4,6 +4,7 @@
 pub use scarlett_camera::path::Key as Spot;
 use scarlett_camera::path::{Blend, Leg};
 use scarlett_core::{EulerAngles, Vec3};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::path::PathBuf;
 
 pub const SPOTS: usize = 5;
@@ -220,8 +221,22 @@ fn project_path(slot: usize) -> Option<PathBuf> {
     Some(folder()?.join(format!("project{}.txt", slot + 1)))
 }
 
+/// 0 is not looked up yet, 1 empty, 2 saved.
+static PROJECT_STATE: [AtomicU8; PROJECTS] = [const { AtomicU8::new(0) }; PROJECTS];
+
+/// Looked up once, since the menu asks on every tick it is shown.
 pub fn has_project(slot: usize) -> bool {
-    project_path(slot).is_some_and(|path| path.is_file())
+    let Some(state) = PROJECT_STATE.get(slot) else {
+        return false;
+    };
+    match state.load(Ordering::Relaxed) {
+        0 => {
+            let saved = project_path(slot).is_some_and(|path| path.is_file());
+            state.store(1 + u8::from(saved), Ordering::Relaxed);
+            saved
+        }
+        known => known == 2,
+    }
 }
 
 pub fn store_project(slot: usize, saved: &Saved) -> std::io::Result<()> {
@@ -229,7 +244,11 @@ pub fn store_project(slot: usize, saved: &Saved) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    std::fs::write(path, encode(saved))
+    std::fs::write(path, encode(saved))?;
+    if let Some(state) = PROJECT_STATE.get(slot) {
+        state.store(2, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// `current` with the shot saved in `slot`, if there is one.

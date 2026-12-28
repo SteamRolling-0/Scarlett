@@ -35,13 +35,16 @@ pub fn point_times(saved: &Saved) -> Vec<f32> {
     build(saved).map_or_else(Vec::new, |path| (0..point_count(saved)).map(|index| path.time_of(index)).collect())
 }
 
-/// `steps + 1` positions spread over the path's time, for drawing it.
-pub fn route(saved: &Saved, steps: u32) -> Vec<Vec3> {
+/// For drawing the path: `steps + 1` positions spread over its time, and when
+/// each point is reached. Built together, so the path is worked out once.
+pub fn overview(saved: &Saved, steps: u32) -> (Vec<Vec3>, Vec<f32>) {
     let Some(path) = build(saved) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let total = path.seconds();
-    (0..=steps).map(|step| path.sample(total * step as f32 / steps as f32).view.position).collect()
+    let route = (0..=steps).map(|step| path.sample(total * step as f32 / steps as f32).view.position).collect();
+    let times = (0..point_count(saved)).map(|index| path.time_of(index)).collect();
+    (route, times)
 }
 
 /// One moment of the path.
