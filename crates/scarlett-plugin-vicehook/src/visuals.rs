@@ -320,6 +320,22 @@ fn vignette(steps: i32) {
     gradient((1.0 - wide, 0.0, wide, 1.0), 0, dark, true);
 }
 
+pub fn wash_count() -> usize {
+    WASHES.len()
+}
+
+pub fn wash_name(wash: usize) -> &'static str {
+    wash.checked_sub(1).and_then(|index| WASHES.get(index)).map_or("Off", |wash| wash.0)
+}
+
+/// A marker's own look, under the Photo page's.
+pub fn draw_marker_look(wash: usize, blur: i32) {
+    edge_blur(blur);
+    if let Some(&(_, colour)) = wash.checked_sub(1).and_then(|index| WASHES.get(index)) {
+        fill((0.0, 0.0, 1.0, 1.0), colour);
+    }
+}
+
 /// Draws the looks, bars and grid. The grid is a guide, so it is left out while
 /// the path plays.
 pub fn draw(window_aspect: f32, playing: bool) {

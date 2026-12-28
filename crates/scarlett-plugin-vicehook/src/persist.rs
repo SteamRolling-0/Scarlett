@@ -17,6 +17,12 @@ pub const DELAY_LIMITS: (f32, f32) = (0.0, 10.0);
 pub const SPEEDS: [f32; 6] = [1.0, 0.75, 0.5, 0.25, 0.1, 0.05];
 /// Longest time a single marker can be given to reach the next.
 pub const LONGEST_LEG: f32 = 120.0;
+/// Camera shake strengths a marker can have, in degrees.
+pub const SHAKES: [(&str, f32); 4] = [("Off", 0.0), ("Light", 0.25), ("Medium", 0.6), ("Heavy", 1.3)];
+/// Saved projects.
+pub const PROJECTS: usize = 5;
+/// Longest title, in characters.
+pub const TITLE_LENGTH: usize = 28;
 
 /// What a path point does, on top of where it is.
 #[derive(Clone, Copy, Default)]
@@ -27,6 +33,12 @@ pub struct Marker {
     pub speed: usize,
     /// Keep the camera aimed at the player's character.
     pub look_at: bool,
+    /// Position in `SHAKES`.
+    pub shake: usize,
+    /// 0 for no colour wash, otherwise one more than its place in the list.
+    pub wash: usize,
+    /// Edge blur, 0 to 10.
+    pub blur: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +53,8 @@ pub struct Saved {
     pub markers: [Marker; PATH_POINTS],
     /// Fade in from black at the start and out at the end.
     pub fade: bool,
+    /// Text shown as the shot begins, padded with zeros.
+    pub title: [u8; TITLE_LENGTH],
     pub path_duration: f32,
     pub path_delay: f32,
     pub path_smooth: bool,
@@ -79,17 +93,22 @@ pub fn encode(saved: &Saved) -> String {
                 Blend::Smooth => 0,
                 Blend::Linear => 1,
                 Blend::Cut => 2,
+                Blend::Fade => 3,
             };
             text += &format!(
-                "marker{}={} {blend} {} {}\n",
+                "marker{}={} {blend} {} {} {} {} {}\n",
                 index + 1,
                 marker.leg.seconds,
                 marker.speed,
-                i32::from(marker.look_at)
+                i32::from(marker.look_at),
+                marker.shake,
+                marker.wash,
+                marker.blur
             );
         }
     }
     text += &format!("fade={}\n", i32::from(saved.fade));
+    text += &format!("title={}\n", saved.title_text());
     text
 }
 
@@ -101,6 +120,10 @@ pub fn decode(text: &str, defaults: Saved, limits: [(f32, f32); 3]) -> Saved {
         let Some((name, value)) = line.split_once('=') else {
             continue;
         };
+        if name.trim() == "title" {
+            saved.set_title(value);
+            continue;
+        }
         let numbers: Vec<f32> = value
             .split_whitespace()
             .map_while(|part| part.parse::<f32>().ok().filter(|number| number.is_finite()))
@@ -113,22 +136,29 @@ pub fn decode(text: &str, defaults: Saved, limits: [(f32, f32); 3]) -> Saved {
             ("path_delay", [number]) => saved.path_delay = number.clamp(DELAY_LIMITS.0, DELAY_LIMITS.1),
             ("path_smooth", [number]) => saved.path_smooth = *number != 0.0,
             ("fade", [number]) => saved.fade = *number != 0.0,
-            (name, &[seconds, blend, speed, look_at]) => {
+            (name, numbers) if name.starts_with("marker") => {
                 let marker = name
                     .strip_prefix("marker")
                     .and_then(|number| number.parse::<usize>().ok())
                     .and_then(|number| number.checked_sub(1))
                     .and_then(|index| saved.markers.get_mut(index));
                 if let Some(marker) = marker {
-                    let blend = match blend as i32 {
+                    // Older files stop after the fourth number.
+                    let number = |index: usize| numbers.get(index).copied().unwrap_or(0.0);
+                    let whole = |index: usize, last: usize| (number(index).max(0.0) as usize).min(last);
+                    let blend = match number(1) as i32 {
                         1 => Blend::Linear,
                         2 => Blend::Cut,
+                        3 => Blend::Fade,
                         _ => Blend::Smooth,
                     };
                     *marker = Marker {
-                        leg: Leg { seconds: seconds.clamp(0.0, LONGEST_LEG), blend },
-                        speed: (speed.max(0.0) as usize).min(SPEEDS.len() - 1),
-                        look_at: look_at != 0.0,
+                        leg: Leg { seconds: number(0).clamp(0.0, LONGEST_LEG), blend },
+                        speed: whole(2, SPEEDS.len() - 1),
+                        look_at: number(3) != 0.0,
+                        shake: whole(4, SHAKES.len() - 1),
+                        wash: whole(5, crate::visuals::wash_count()),
+                        blur: whole(6, 10) as i32,
                     };
                 }
             }
@@ -156,6 +186,62 @@ pub fn decode(text: &str, defaults: Saved, limits: [(f32, f32); 3]) -> Saved {
         }
     }
     saved
+}
+
+impl Saved {
+    pub fn title_text(&self) -> &str {
+        let end = self.title.iter().position(|&byte| byte == 0).unwrap_or(TITLE_LENGTH);
+        core::str::from_utf8(&self.title[..end]).unwrap_or("")
+    }
+
+    /// Keeps the printable ASCII of `text`, as far as it fits.
+    pub fn set_title(&mut self, text: &str) {
+        self.title = [0; TITLE_LENGTH];
+        let printable = text.bytes().filter(|byte| (b' '..=b'~').contains(byte));
+        for (slot, byte) in self.title.iter_mut().zip(printable) {
+            *slot = byte;
+        }
+    }
+
+    /// Takes the shot (markers and how they play) from `other`, leaving the
+    /// camera settings, spots and video choice alone.
+    pub fn take_shot(&mut self, other: &Saved) {
+        self.path = other.path;
+        self.markers = other.markers;
+        self.fade = other.fade;
+        self.title = other.title;
+        self.path_duration = other.path_duration;
+        self.path_delay = other.path_delay;
+        self.path_smooth = other.path_smooth;
+    }
+}
+
+fn project_path(slot: usize) -> Option<PathBuf> {
+    Some(folder()?.join(format!("project{}.txt", slot + 1)))
+}
+
+pub fn has_project(slot: usize) -> bool {
+    project_path(slot).is_some_and(|path| path.is_file())
+}
+
+pub fn store_project(slot: usize, saved: &Saved) -> std::io::Result<()> {
+    let path = project_path(slot).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "APPDATA is not set"))?;
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(path, encode(saved))
+}
+
+/// `current` with the shot saved in `slot`, if there is one.
+pub fn load_project(slot: usize, current: Saved, limits: [(f32, f32); 3]) -> Option<Saved> {
+    let text = std::fs::read_to_string(project_path(slot)?).ok()?;
+    let mut empty = current;
+    empty.path = [None; PATH_POINTS];
+    empty.markers = [Marker::default(); PATH_POINTS];
+    empty.title = [0; TITLE_LENGTH];
+    let mut result = current;
+    result.take_shot(&decode(&text, empty, limits));
+    Some(result)
 }
 
 /// Where Scarlett keeps its files.
@@ -196,7 +282,15 @@ mod tests {
         boost_multiplier: 3.0,
         spots: [None; SPOTS],
         path: [None; PATH_POINTS],
-        markers: [Marker { leg: Leg { seconds: 0.0, blend: Blend::Smooth }, speed: 0, look_at: false }; PATH_POINTS],
+        markers: [Marker {
+            leg: Leg { seconds: 0.0, blend: Blend::Smooth },
+            speed: 0,
+            look_at: false,
+            shake: 0,
+            wash: 0,
+            blur: 0,
+        }; PATH_POINTS],
+        title: [0; TITLE_LENGTH],
         fade: false,
         path_duration: 10.0,
         path_delay: 3.0,
@@ -217,14 +311,18 @@ mod tests {
         saved.path_duration = 25.0;
         saved.path_smooth = false;
         saved.fade = true;
-        saved.markers[0] = Marker { leg: Leg { seconds: 4.5, blend: Blend::Cut }, speed: 3, look_at: true };
+        let leg = Leg { seconds: 4.5, blend: Blend::Fade };
+        saved.markers[0] = Marker { leg, speed: 3, look_at: true, shake: 2, wash: 1, blur: 4 };
+        saved.set_title("Vice City = home");
         let read = decode(&encode(&saved), DEFAULTS, LIMITS);
         assert_eq!(read.move_speed, 42.0);
         assert!(read.path[0] == saved.path[0] && read.path[1].is_none());
         assert_eq!((read.path_duration, read.path_smooth), (25.0, false));
         assert!(read.spots[0].is_none());
         let marker = read.markers[0];
-        assert_eq!((marker.leg.seconds, marker.leg.blend, marker.speed, marker.look_at), (4.5, Blend::Cut, 3, true));
+        assert_eq!((marker.leg.seconds, marker.leg.blend, marker.speed, marker.look_at), (4.5, Blend::Fade, 3, true));
+        assert_eq!((marker.shake, marker.wash, marker.blur), (2, 1, 4));
+        assert_eq!(read.title_text(), "Vice City = home");
         assert!(read.fade);
         let spot = read.spots[4].expect("spot 5 was saved");
         assert_eq!((spot.position.x, spot.orientation.pitch, spot.fov_degrees), (-1234.5, -0.5, 70.0));

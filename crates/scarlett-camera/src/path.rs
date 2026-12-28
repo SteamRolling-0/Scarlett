@@ -26,6 +26,15 @@ pub enum Blend {
     Linear,
     /// Holding the point, then jumping to the next.
     Cut,
+    /// A cut that the player of the path hides behind a dip to black.
+    Fade,
+}
+
+impl Blend {
+    /// Whether the camera jumps rather than travels.
+    pub fn jumps(self) -> bool {
+        matches!(self, Blend::Cut | Blend::Fade)
+    }
 }
 
 /// The stretch from one point to the next.
@@ -112,7 +121,7 @@ impl Path {
 
     /// The rate of change at a point, taken from the neighbours it is joined to.
     fn tangent(&self, index: usize, channel: usize) -> f32 {
-        let joined = |leg: usize| self.blends.get(leg).is_some_and(|&blend| blend != Blend::Cut);
+        let joined = |leg: usize| self.blends.get(leg).is_some_and(|&blend| !blend.jumps());
         let back = index > 0 && joined(index - 1);
         let on = joined(index);
         if self.ease_ends && !(back && on) {
@@ -140,7 +149,7 @@ impl Path {
         let v: [f32; CHANNELS] = std::array::from_fn(|c| {
             let (from, to) = (self.values[leg][c], self.values[leg + 1][c]);
             match self.blends[leg] {
-                Blend::Cut => {
+                Blend::Cut | Blend::Fade => {
                     if t < 1.0 {
                         from
                     } else {

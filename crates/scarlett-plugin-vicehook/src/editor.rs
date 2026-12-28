@@ -6,64 +6,143 @@ use vicehook::sys;
 use crate::persist::{self, Marker};
 use scarlett_camera::path::Blend;
 
-// Settings on the page, in order.
-pub const ROW_MARKER: usize = 0;
-pub const ROW_ADD: usize = 1;
-pub const ROW_UPDATE: usize = 2;
-pub const ROW_DELETE: usize = 3;
-pub const ROW_LEG_TIME: usize = 4;
-pub const ROW_BLEND: usize = 5;
-pub const ROW_SPEED: usize = 6;
-pub const ROW_LOOK_AT: usize = 7;
-pub const ROW_TIMELINE: usize = 8;
-pub const ROW_PLAY: usize = 9;
-pub const ROW_DURATION: usize = 10;
-pub const ROW_DELAY: usize = 11;
-pub const ROW_EASE: usize = 12;
-pub const ROW_FADE: usize = 13;
-pub const ROW_VIDEO: usize = 14;
-pub const ROW_CLEAR: usize = 15;
-pub const ROW_EXPORT: usize = 16;
-pub const ROWS: usize = ROW_EXPORT + 1;
+/// One setting on the page.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Item {
+    Section,
+    Add,
+    Marker,
+    Timeline,
+    Play,
+    Undo,
+    Update,
+    Delete,
+    LegTime,
+    Blend,
+    Speed,
+    LookAt,
+    Shake,
+    Filter,
+    Blur,
+    Shot,
+    CreateShot,
+    Duration,
+    Delay,
+    Ease,
+    Fade,
+    Title,
+    Video,
+    Slot,
+    SaveProject,
+    LoadProject,
+    Clear,
+    Export,
+}
+
+/// The page is split into short sections, switched with its first row.
+pub const SECTIONS: [(&str, &[Item]); 4] = {
+    use Item::*;
+    [
+        ("Timeline", &[Section, Add, Marker, Timeline, Play, Undo]),
+        ("Marker", &[Section, Marker, Update, Delete, LegTime, Blend, Speed, LookAt, Shake, Filter, Blur]),
+        ("Shot & Style", &[Section, Shot, CreateShot, Duration, Delay, Ease, Fade, Title, Video]),
+        ("Project", &[Section, Slot, SaveProject, LoadProject, Clear, Export]),
+    ]
+};
+
+pub fn items(section: usize) -> &'static [Item] {
+    SECTIONS[section.min(SECTIONS.len() - 1)].1
+}
+
+impl Item {
+    /// What the row does, shown under the list.
+    pub fn help(self) -> &'static str {
+        match self {
+            Item::Section => "← → switches between the editor's sections",
+            Item::Add => "Saves this view as a marker (key: M)",
+            Item::Marker => "Jumps between markers (keys: [ and ])",
+            Item::Timeline => "Scrubs through your shot",
+            Item::Play => "Plays the shot; press P again to stop",
+            Item::Undo => "Takes back the last change to the markers",
+            Item::Update => "Moves this marker to the current view",
+            Item::Delete => "Removes this marker",
+            Item::LegTime => "Seconds to the next marker (Bksp: Auto)",
+            Item::Blend => "How the camera travels to the next marker",
+            Item::Speed => "Slow motion until the next marker",
+            Item::LookAt => "Keeps the camera aimed at your character",
+            Item::Shake => "Handheld camera movement",
+            Item::Filter => "A colour wash from this marker on",
+            Item::Blur => "Blurs top and bottom from this marker on",
+            Item::Shot => "Picks a ready-made camera move",
+            Item::CreateShot => "Builds it from this view (empty timeline)",
+            Item::Duration => "Length of the shot for markers on Auto",
+            Item::Delay => "Wait before the camera sets off",
+            Item::Ease => "Eases the start and end of movement",
+            Item::Fade => "Fades from and to black",
+            Item::Title => "Text shown as the shot begins",
+            Item::Video => "Records an MP4 while the shot plays",
+            Item::Slot => "Which of the saved projects to use",
+            Item::SaveProject => "Keeps these markers in the chosen slot",
+            Item::LoadProject => "Replaces the markers with the saved ones",
+            Item::Clear => "Removes every marker",
+            Item::Export => "Writes the camera movement to a CSV file",
+        }
+    }
+
+    /// Short lists repeat slowly when held.
+    pub fn is_list(self) -> bool {
+        matches!(
+            self,
+            Item::Section
+                | Item::Marker
+                | Item::Blend
+                | Item::Speed
+                | Item::Shake
+                | Item::Filter
+                | Item::Shot
+                | Item::Slot
+                | Item::Video
+        )
+    }
+}
 
 /// One arrow press on Time to Next, in seconds.
 pub const LEG_STEP: f32 = 0.5;
 /// One arrow press on the timeline, in seconds.
 pub const SCRUB_STEP: f32 = 0.2;
 
-/// Whether a row is a short list, which should repeat slowly when held.
-pub fn is_list(row: usize) -> bool {
-    matches!(row, ROW_MARKER | ROW_BLEND | ROW_SPEED | ROW_VIDEO)
-}
-
 pub fn blend_name(blend: Blend) -> &'static str {
     match blend {
         Blend::Smooth => "Smooth",
         Blend::Linear => "Linear",
         Blend::Cut => "Cut",
+        Blend::Fade => "Fade to Black",
     }
 }
 
-pub fn step_blend(blend: Blend, direction: i32) -> Blend {
-    const ORDER: [Blend; 3] = [Blend::Smooth, Blend::Linear, Blend::Cut];
-    let at = ORDER.iter().position(|&each| each == blend).unwrap_or(0);
-    ORDER[at.saturating_add_signed(direction as isize).min(ORDER.len() - 1)]
+fn step(current: usize, direction: i32, count: usize) -> usize {
+    current.saturating_add_signed(direction as isize).min(count - 1)
 }
 
 /// Changes one of a marker's settings. Returns false for other rows.
-pub fn adjust_marker(marker: &mut Marker, row: usize, direction: i32) -> bool {
-    match row {
-        ROW_LEG_TIME => {
+pub fn adjust_marker(marker: &mut Marker, item: Item, direction: i32) -> bool {
+    match item {
+        Item::LegTime => {
             // Zero is "Auto".
             let seconds = marker.leg.seconds + direction as f32 * LEG_STEP;
             marker.leg.seconds = seconds.clamp(0.0, persist::LONGEST_LEG);
         }
-        ROW_BLEND => marker.leg.blend = step_blend(marker.leg.blend, direction),
-        // Right slows down.
-        ROW_SPEED => {
-            marker.speed = marker.speed.saturating_add_signed(direction as isize).min(persist::SPEEDS.len() - 1);
+        Item::Blend => {
+            const ORDER: [Blend; 4] = [Blend::Smooth, Blend::Linear, Blend::Cut, Blend::Fade];
+            let at = ORDER.iter().position(|&each| each == marker.leg.blend).unwrap_or(0);
+            marker.leg.blend = ORDER[step(at, direction, ORDER.len())];
         }
-        ROW_LOOK_AT => marker.look_at = direction > 0,
+        // Right slows down.
+        Item::Speed => marker.speed = step(marker.speed, direction, persist::SPEEDS.len()),
+        Item::LookAt => marker.look_at = direction > 0,
+        Item::Shake => marker.shake = step(marker.shake, direction, persist::SHAKES.len()),
+        Item::Filter => marker.wash = step(marker.wash, direction, crate::visuals::wash_count() + 1),
+        Item::Blur => marker.blur = (marker.blur + direction).clamp(0, 10),
         _ => return false,
     }
     true
@@ -78,6 +157,43 @@ pub fn draw_fade(amount: f32) {
     let alpha = (amount.clamp(0.0, 1.0) * 255.0) as u32;
     if alpha > 0 {
         fill(0.0, 0.0, 1.0, 1.0, alpha);
+    }
+}
+
+fn text(content: &str, x: f32, y: f32, size: f32, rgba: u32) {
+    let Ok(content) = std::ffi::CString::new(content) else {
+        return;
+    };
+    let font = unsafe { sys::createFont(c"Segoe UI".as_ptr(), 600, 0) };
+    // The last-but-one argument is the alignment: 1 is centred.
+    unsafe { sys::drawTextFont(content.as_ptr(), x, y, size, rgba, 1, font) };
+}
+
+/// The shot's title, low in the middle of the picture.
+pub fn draw_title(title: &str, opacity: f32) {
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0) as u32;
+    if alpha == 0 || title.is_empty() {
+        return;
+    }
+    text(title, 0.502, 0.762, 0.06, alpha * 3 / 4);
+    text(title, 0.5, 0.76, 0.06, 0xFFFF_FF00 | alpha);
+}
+
+/// Numbered markers and the route between them, drawn where they are in the
+/// world. `markers` and `route` are screen positions; `None` is out of sight.
+pub fn draw_in_world(markers: &[Option<(f32, f32)>], route: &[Option<(f32, f32)>], selected: usize, aspect: f32) {
+    for &(x, y) in route.iter().flatten() {
+        fill(x - 0.0015 / aspect, y - 0.0015, 0.003 / aspect, 0.003, 0xFFFF_FF90);
+    }
+    for (index, place) in markers.iter().enumerate() {
+        let Some((x, y)) = *place else {
+            continue;
+        };
+        let (size, colour) = if index == selected { (0.030, 0xFF2B_1CF0) } else { (0.024, 0x0F13_1BE0) };
+        unsafe {
+            sys::drawGradient(x - size / 2.0 / aspect, y - size / 2.0, size / aspect, size, colour, colour, 0, size / 2.0, 0.0);
+        }
+        text(&(index + 1).to_string(), x, y - 0.009, 0.017, 0xFFFF_FFFF);
     }
 }
 
@@ -106,13 +222,20 @@ mod tests {
     #[test]
     fn marker_settings_stop_at_their_ends() {
         let mut marker = Marker::default();
-        assert!(adjust_marker(&mut marker, ROW_LEG_TIME, -1));
+        assert!(adjust_marker(&mut marker, Item::LegTime, -1));
         assert_eq!(marker.leg.seconds, 0.0);
-        adjust_marker(&mut marker, ROW_LEG_TIME, 1);
-        adjust_marker(&mut marker, ROW_SPEED, -1);
+        adjust_marker(&mut marker, Item::LegTime, 1);
+        adjust_marker(&mut marker, Item::Speed, -1);
         assert_eq!((marker.leg.seconds, marker.speed), (LEG_STEP, 0));
-        assert_eq!(step_blend(Blend::Cut, 1), Blend::Cut);
-        assert_eq!(step_blend(Blend::Smooth, 1), Blend::Linear);
-        assert!(!adjust_marker(&mut marker, ROW_PLAY, 1));
+        for _ in 0..9 {
+            adjust_marker(&mut marker, Item::Blend, 1);
+        }
+        assert_eq!(marker.leg.blend, Blend::Fade);
+        assert!(!adjust_marker(&mut marker, Item::Play, 1));
+    }
+
+    #[test]
+    fn every_section_starts_with_the_switch() {
+        assert!((0..SECTIONS.len()).all(|section| items(section)[0] == Item::Section));
     }
 }

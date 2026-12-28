@@ -96,12 +96,14 @@ On the **Editor** page, fly to a view and run **Add Marker** (Right), up to 20 t
 
 ## Editor
 
-The **Editor** page works like the camera side of GTA V's Rockstar Editor. It films the live game: it cannot record gameplay and replay it, add music, or join clips.
+The **Editor** page works like the camera side of GTA V's Rockstar Editor. It films the live game: it cannot record gameplay and replay it, add music, or join recorded clips.
 
-- **Add Marker** puts the current view after the chosen marker. **Marker** steps between them, **Update Marker** replaces the chosen one with the current view, and **Delete Marker** removes it.
-- Each marker has its own **Time to Next** (Auto shares out **Auto Duration**; Backspace returns to Auto), **Blend** (Smooth, Linear or Cut), **Game Speed** (slow motion until the next marker; camera timing is unchanged) and **Look at Character**.
-- **Timeline** scrubs through the path. The bar along the bottom shows the markers, the chosen one in red.
-- **Fade In & Out** fades from and to black. **Video**, **Play Path (P)** and **Export to CSV** are as before. The CSV does not include Look at Character.
+Keys while flying: **M** adds a marker, **[** and **]** step between markers, **P** plays or stops. With the page open, markers and the route are drawn in the world and a timeline runs along the bottom. The first row switches section, and a line under the list explains the selected row.
+
+- **Timeline:** add markers, step between them, scrub, play, undo.
+- **Marker:** update or delete the chosen marker, and set Time to Next, Transition (Smooth, Linear, Cut, Fade to Black), Game Speed, Look at Character, Camera Shake, Filter and Edge Blur.
+- **Shot & Style:** quick shots (Orbit Character, Push In, Rise Up, Pan Across; they need an empty timeline), Auto Duration, Start Delay, smoothing, fades, Title Text and Video.
+- **Project:** five project slots (`%APPDATA%\Scarlett\project1.txt` and so on), clear all, and CSV export.
 
 ## Photo
 

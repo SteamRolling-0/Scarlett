@@ -1,13 +1,17 @@
 //! Plays the saved camera path, and writes it out for other programs.
 
 use crate::persist::{self, Marker, Saved, Spot};
-use scarlett_camera::path::{Leg, Path};
+use scarlett_camera::path::{Blend, Leg, Path};
 use scarlett_core::Vec3;
 use std::path::PathBuf;
 
 const EXPORT_FRAMES_PER_SECOND: f32 = 30.0;
 /// Length of the fade at each end.
 const FADE_SECONDS: f32 = 1.0;
+/// Each side of a "Fade to Black" cut.
+const DIP_SECONDS: f32 = 0.6;
+/// How long the title stays.
+const TITLE_SECONDS: f32 = 3.5;
 /// Height above the character's position to aim at.
 const AIM_HEIGHT: f32 = 0.6;
 
@@ -31,6 +35,15 @@ pub fn point_times(saved: &Saved) -> Vec<f32> {
     build(saved).map_or_else(Vec::new, |path| (0..point_count(saved)).map(|index| path.time_of(index)).collect())
 }
 
+/// `steps + 1` positions spread over the path's time, for drawing it.
+pub fn route(saved: &Saved, steps: u32) -> Vec<Vec3> {
+    let Some(path) = build(saved) else {
+        return Vec::new();
+    };
+    let total = path.seconds();
+    (0..=steps).map(|step| path.sample(total * step as f32 / steps as f32).view.position).collect()
+}
+
 /// One moment of the path.
 pub struct Moment {
     pub view: Spot,
@@ -40,6 +53,11 @@ pub struct Moment {
     pub look_at: f32,
     /// How black the picture is, from 0 to 1.
     pub fade: f32,
+    /// The marker's colour wash and edge blur.
+    pub wash: usize,
+    pub blur: i32,
+    /// How visible the title is.
+    pub title: f32,
     pub finished: bool,
 }
 
@@ -55,20 +73,48 @@ pub fn view_at(saved: &Saved, elapsed: f32) -> Option<Moment> {
     let weight = |marker: Marker| f32::from(u8::from(marker.look_at));
     // Eases from one marker's choice to the next, except across a cut.
     let eased = sample.along * sample.along * (3.0 - 2.0 * sample.along);
-    let towards = if marker.leg.blend == scarlett_camera::path::Blend::Cut { 0.0 } else { eased };
-    let fade = if saved.fade {
+    let towards = if marker.leg.blend.jumps() { 0.0 } else { eased };
+    // Darkest at each "Fade to Black" jump.
+    let dip = (0..point_count(saved).saturating_sub(1))
+        .filter(|&leg| saved.markers[leg].leg.blend == Blend::Fade)
+        .map(|leg| 1.0 - (into - path.time_of(leg + 1)).abs() / DIP_SECONDS)
+        .fold(0.0, f32::max);
+    let ends = if saved.fade {
         let fade_time = FADE_SECONDS.min(total / 2.0);
         (1.0 - into.min(total - into) / fade_time).clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let mut view = sample.view;
+    shake(&mut view.orientation, into, persist::SHAKES[marker.shake.min(persist::SHAKES.len() - 1)].1);
+    let shown = elapsed - saved.path_delay;
+    let title = if (0.0..TITLE_SECONDS).contains(&shown) {
+        (shown / 0.5).min((TITLE_SECONDS - shown) / 0.8).min(1.0)
+    } else {
+        0.0
+    };
     Some(Moment {
-        view: sample.view,
+        view,
+        wash: marker.wash,
+        blur: marker.blur,
+        title,
         speed: persist::SPEEDS[marker.speed.min(persist::SPEEDS.len() - 1)],
         look_at: weight(marker) + (weight(next) - weight(marker)) * towards,
-        fade,
+        fade: ends.max(dip),
         finished: elapsed - saved.path_delay >= total,
     })
+}
+
+/// Small, uneven, repeatable movements of up to about `degrees`.
+fn shake(orientation: &mut scarlett_core::EulerAngles, seconds: f32, degrees: f32) {
+    if degrees <= 0.0 {
+        return;
+    }
+    let wave = |a: f32, b: f32| 0.65 * (seconds * a).sin() + 0.35 * (seconds * b + 1.7).sin();
+    let size = degrees.to_radians();
+    orientation.yaw += size * wave(5.3, 11.9);
+    orientation.pitch += size * wave(6.7, 13.1);
+    orientation.roll += size * 0.5 * wave(3.9, 9.7);
 }
 
 /// Turns `view` towards `target` by `amount`, from 0 to 1.
@@ -167,6 +213,7 @@ mod tests {
             path,
             markers: [Marker::default(); persist::PATH_POINTS],
             fade: false,
+            title: [0; persist::TITLE_LENGTH],
             path_duration: 10.0,
             path_delay: 3.0,
             path_smooth: false,
@@ -181,6 +228,16 @@ mod tests {
         assert_eq!((at(2.0).view.position.x, at(2.0).finished), (0.0, false));
         assert!((at(8.0).view.position.x - 50.0).abs() < 1e-3);
         assert!(at(13.0).finished);
+    }
+
+    #[test]
+    fn fade_to_black_dips_at_the_jump() {
+        let mut value = saved();
+        value.path[2] = value.path[0];
+        value.markers[0].leg = Leg { seconds: 4.0, blend: Blend::Fade };
+        let fade = |into: f32| view_at(&value, 3.0 + into).expect("three points").fade;
+        assert_eq!((fade(1.0), fade(4.0)), (0.0, 1.0));
+        assert!(fade(4.3) > 0.4 && fade(4.3) < 0.6);
     }
 
     #[test]

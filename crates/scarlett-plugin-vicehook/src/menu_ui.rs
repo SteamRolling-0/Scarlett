@@ -91,6 +91,8 @@ pub struct Menu<'a> {
     pub position: Option<(usize, usize)>,
     /// The text typed so far, while entering an exact value.
     pub typing: Option<&'a str>,
+    /// A line about the selected row.
+    pub help: Option<&'a str>,
 }
 
 struct Canvas {
@@ -157,8 +159,10 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
     let footer = y + ROWS_TOP + cards + 0.008;
     // Pages that can reset a setting have a third line of hints.
     let resets = menu.page == CAMERA_PAGE || menu.page == VISUALS_PAGE;
-    let extra = if resets && menu.typing.is_none() { HINT_ROW } else { 0.0 };
-    let height = footer + FOOTER_SPACE + extra - y;
+    // The row counter of a scrolling list sits on that line too.
+    let extra = if (resets || menu.position.is_some()) && menu.typing.is_none() { HINT_ROW } else { 0.0 };
+    let about = if menu.help.is_some() && menu.typing.is_none() { HINT_ROW } else { 0.0 };
+    let height = footer + FOOTER_SPACE + extra + about - y;
 
     // A soft shadow from a few faint, growing layers.
     for step in 1..=3 {
@@ -235,6 +239,10 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
             canvas.text("Enter: Apply   Esc: Cancel", centre, footer + 0.052, 0.0145, MUTED, Align::Centre, Weight::Regular);
         }
         None => {
+            if let Some(help) = menu.help {
+                canvas.text(help, left, footer + 0.006, 0.0145, TEXT, Align::Left, Weight::Regular);
+            }
+            let footer = footer + about;
             // Two columns of hints, so they fit a narrow panel.
             let second = left + inner / 2.0 + 0.012;
             let lower = footer + 0.040;
@@ -339,6 +347,7 @@ mod tests {
             selected: 0,
             position: None,
             typing,
+            help: None,
         }
     }
 

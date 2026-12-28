@@ -5,6 +5,7 @@ mod blips;
 mod menu_ui;
 mod persist;
 mod editor;
+mod shots;
 mod photo;
 mod playback;
 mod raw_mouse;
@@ -32,6 +33,9 @@ const VK_C: u32 = 0x43;
 const VK_D: u32 = 0x44;
 const VK_E: u32 = 0x45;
 const VK_P: u32 = 0x50;
+const VK_M: u32 = 0x4D;
+const VK_OEM_4: u32 = 0xDB;
+const VK_OEM_6: u32 = 0xDD;
 const VK_Q: u32 = 0x51;
 const VK_R: u32 = 0x52;
 const VK_S: u32 = 0x53;
@@ -54,10 +58,10 @@ const MENU_INPUT_KEYS: [u32; 28] = [
     VK_OEM_PERIOD, VK_BACK, VK_ESCAPE, VK_T, VK_RETURN, VK_TAB,
     VK_OEM_MINUS, VK_SUBTRACT,
 ];
-const CAMERA_CONTROL_KEYS: [u32; 20] = [
+const CAMERA_CONTROL_KEYS: [u32; 23] = [
     VK_SHIFT, VK_CONTROL, VK_SPACE, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
     VK_A, VK_C, VK_D, VK_E, VK_Q, VK_R, VK_S, VK_W, VK_Z,
-    VK_NUMPAD_DECIMAL, VK_DELETE, VK_RETURN, VK_P,
+    VK_NUMPAD_DECIMAL, VK_DELETE, VK_RETURN, VK_P, VK_M, VK_OEM_4, VK_OEM_6,
 ];
 const ROT_ORDER_YXZ: i32 = 2;
 // Typed values may go past the sliders, but only this far.
@@ -84,7 +88,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 41";
+const BUILD: &str = "build 42";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -192,6 +196,15 @@ struct CameraState {
     record_from: Option<f32>,
     /// Seconds spent loading the first view, while it is still loading.
     preload: Option<f32>,
+    /// The Editor page's section, quick shot and project slot.
+    section: usize,
+    shot: usize,
+    slot: usize,
+    typing_title: bool,
+    /// The colour wash and edge blur of the marker being shown.
+    wash: usize,
+    blur: i32,
+    title_opacity: f32,
     /// The marker chosen on the Editor page.
     marker: usize,
     /// Seconds into the path shown by the timeline.
@@ -216,6 +229,7 @@ fn saved() -> persist::Saved {
             path: [None; persist::PATH_POINTS],
             markers: [persist::Marker::default(); persist::PATH_POINTS],
             fade: false,
+            title: [0; persist::TITLE_LENGTH],
             path_duration: 10.0,
             path_delay: 3.0,
             path_smooth: true,
@@ -522,6 +536,13 @@ fn enable_freecam(state: &mut Option<CameraState>) {
         slowed: false,
         record_from: None,
         preload: None,
+        section: 0,
+        shot: 0,
+        slot: 0,
+        typing_title: false,
+        wash: 0,
+        blur: 0,
+        title_opacity: 0.0,
         marker: 0,
         preview: 0.0,
         game_speed: 1.0,
@@ -747,6 +768,7 @@ fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
     // The marker's speed starts when the path sets off.
     camera.game_speed = if elapsed >= value.path_delay { moment.speed } else { 1.0 };
     camera.fade = moment.fade;
+    camera.title_opacity = moment.title;
     let total = playback::seconds(&value);
     camera.preview = (elapsed - value.path_delay).clamp(0.0, total);
     let holding_tail = matches!(phase, recorder::Phase::Capturing(_))
@@ -772,6 +794,7 @@ fn show_moment(camera: &mut CameraState, moment: &playback::Moment) {
     camera.fov_degrees = view.fov_degrees.clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
     camera.target_fov_degrees = camera.fov_degrees;
     camera.pose.vertical_fov_radians = camera.fov_degrees.to_radians();
+    (camera.wash, camera.blur) = (moment.wash, moment.blur);
 }
 
 /// Shows the chosen marker's view and moves the timeline to it.
@@ -782,19 +805,92 @@ fn go_to_marker(camera: &mut CameraState, value: &persist::Saved) {
     }
 }
 
+/// The markers before the last change that added or removed some.
+static UNDO: Mutex<Option<persist::Saved>> = Mutex::new(None);
+
+fn lock_undo() -> std::sync::MutexGuard<'static, Option<persist::Saved>> {
+    UNDO.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn editor_item(camera: &CameraState) -> editor::Item {
+    let items = editor::items(camera.section);
+    items[camera.selected_setting.min(items.len() - 1)]
+}
+
+/// Saves a change to the markers, keeping what was there for Undo.
+fn change_shot(value: persist::Saved) {
+    *lock_undo() = Some(saved());
+    save(value);
+}
+
+fn add_marker(camera: &mut CameraState) {
+    let mut value = saved();
+    let count = playback::point_count(&value);
+    let at = if count == 0 { 0 } else { camera.marker.min(count - 1) + 1 };
+    if playback::insert(&mut value, at, current_view(camera)) {
+        camera.marker = at;
+        camera.preview = playback::point_times(&value).get(at).copied().unwrap_or(0.0);
+        change_shot(value);
+        vicehook::notify(&format!("SCARLETT: Marker {} added", at + 1));
+    } else {
+        vicehook::notify("SCARLETT: The timeline is full");
+    }
+}
+
+/// Moves to the marker `direction` away and shows its view.
+fn step_marker(camera: &mut CameraState, direction: i32) {
+    let value = saved();
+    let count = playback::point_count(&value);
+    camera.marker = camera.marker.saturating_add_signed(direction as isize).min(count.saturating_sub(1));
+    go_to_marker(camera, &value);
+}
+
+fn create_shot(camera: &mut CameraState) {
+    let mut value = saved();
+    if playback::point_count(&value) > 0 {
+        vicehook::notify("SCARLETT: Clear the markers first (Project section)");
+        return;
+    }
+    if !camera.player.valid() || !ENTITY::DOES_ENTITY_EXIST(camera.player) {
+        return;
+    }
+    let character = world_vector(ENTITY::GET_ENTITY_COORDS(camera.player, true));
+    for (index, view) in shots::build(camera.shot, current_view(camera), character).into_iter().enumerate() {
+        playback::insert(&mut value, index, view);
+    }
+    camera.marker = 0;
+    camera.preview = 0.0;
+    change_shot(value);
+    vicehook::notify("SCARLETT: Shot created - press P to play it");
+}
+
 /// Left or Right on the Editor page. Actions run on a fresh press of Right only.
 fn use_editor(camera: &mut CameraState, direction: i32, fresh_right: bool) {
+    use editor::Item;
     let mut value = saved();
     let count = playback::point_count(&value);
     camera.marker = camera.marker.min(count.saturating_sub(1));
     let step = direction as f32;
-    match camera.selected_setting {
-        editor::ROW_MARKER => {
-            camera.marker = camera.marker.saturating_add_signed(direction as isize).min(count.saturating_sub(1));
-            go_to_marker(camera, &value);
+    let stepped = |current: usize, choices: usize| current.saturating_add_signed(direction as isize).min(choices - 1);
+    let item = editor_item(camera);
+    match item {
+        Item::Section => {
+            camera.section = stepped(camera.section, editor::SECTIONS.len());
             return;
         }
-        editor::ROW_TIMELINE => {
+        Item::Marker => {
+            step_marker(camera, direction);
+            return;
+        }
+        Item::Shot => {
+            camera.shot = stepped(camera.shot, shots::NAMES.len());
+            return;
+        }
+        Item::Slot => {
+            camera.slot = stepped(camera.slot, persist::PROJECTS);
+            return;
+        }
+        Item::Timeline => {
             let total = playback::seconds(&value);
             camera.preview = (camera.preview + step * editor::SCRUB_STEP).clamp(0.0, total);
             if let Some(moment) = playback::view_at(&value, value.path_delay + camera.preview) {
@@ -805,52 +901,98 @@ fn use_editor(camera: &mut CameraState, direction: i32, fresh_right: bool) {
             }
             return;
         }
-        editor::ROW_DURATION => {
+        Item::Duration => {
             let (minimum, maximum) = persist::DURATION_LIMITS;
             value.path_duration = (value.path_duration + step).clamp(minimum, maximum);
         }
-        editor::ROW_DELAY => {
+        Item::Delay => {
             let (minimum, maximum) = persist::DELAY_LIMITS;
             value.path_delay = (value.path_delay + step).clamp(minimum, maximum);
         }
-        editor::ROW_EASE => value.path_smooth = direction > 0,
-        editor::ROW_FADE => value.fade = direction > 0,
-        editor::ROW_VIDEO => {
-            value.video = value.video.saturating_add_signed(direction as isize).min(recorder::FORMATS.len());
-        }
-        row @ (editor::ROW_LEG_TIME | editor::ROW_BLEND | editor::ROW_SPEED | editor::ROW_LOOK_AT) => {
+        Item::Ease => value.path_smooth = direction > 0,
+        Item::Fade => value.fade = direction > 0,
+        Item::Video => value.video = stepped(value.video, recorder::FORMATS.len() + 1),
+        Item::LegTime | Item::Blend | Item::Speed | Item::LookAt | Item::Shake | Item::Filter | Item::Blur => {
             if count == 0 {
                 return;
             }
-            editor::adjust_marker(&mut value.markers[camera.marker], row, direction);
+            editor::adjust_marker(&mut value.markers[camera.marker], item, direction);
         }
         _ if !fresh_right => return,
-        editor::ROW_ADD => {
-            let at = if count == 0 { 0 } else { camera.marker + 1 };
-            if playback::insert(&mut value, at, current_view(camera)) {
-                camera.marker = at;
-            } else {
-                vicehook::notify("SCARLETT: The path is full");
-            }
+        Item::Add => {
+            add_marker(camera);
+            return;
         }
-        editor::ROW_UPDATE => match value.path.get_mut(camera.marker) {
-            Some(slot @ Some(_)) => *slot = Some(current_view(camera)),
-            _ => vicehook::notify("SCARLETT: Add a marker first"),
-        },
-        editor::ROW_DELETE => {
+        Item::CreateShot => {
+            create_shot(camera);
+            return;
+        }
+        Item::Update => {
+            match value.path.get_mut(camera.marker) {
+                Some(slot @ Some(_)) => *slot = Some(current_view(camera)),
+                _ => return vicehook::notify("SCARLETT: Add a marker first"),
+            }
+            change_shot(value);
+            return;
+        }
+        Item::Delete => {
             playback::remove(&mut value, camera.marker);
             camera.marker = camera.marker.min(count.saturating_sub(2));
+            change_shot(value);
+            return;
         }
-        editor::ROW_CLEAR => {
+        Item::Clear => {
             value.path = [None; persist::PATH_POINTS];
             value.markers = [persist::Marker::default(); persist::PATH_POINTS];
             camera.marker = 0;
+            camera.preview = 0.0;
+            change_shot(value);
+            return;
         }
-        editor::ROW_PLAY => {
+        Item::Undo => {
+            let previous = lock_undo().take();
+            match previous {
+                Some(previous) => {
+                    value.take_shot(&previous);
+                    save(value);
+                }
+                None => vicehook::notify("SCARLETT: Nothing to undo"),
+            }
+            return;
+        }
+        Item::Title => {
+            camera.typing_title = true;
+            camera.editing_value = true;
+            // Presses made earlier must not appear in the title.
+            for key in TITLE_KEYS {
+                let _ = vicehook::key_pressed(key);
+            }
+            return;
+        }
+        Item::SaveProject => {
+            match persist::store_project(camera.slot, &value) {
+                Ok(()) => vicehook::notify(&format!("SCARLETT: Saved project {}", camera.slot + 1)),
+                Err(error) => vicehook::notify(&format!("SCARLETT: Could not save: {error}")),
+            }
+            return;
+        }
+        Item::LoadProject => {
+            let limits = [TYPED_LOOK_LIMITS, TYPED_SPEED_LIMITS, TYPED_BOOST_LIMITS];
+            match persist::load_project(camera.slot, value, limits) {
+                Some(loaded) => {
+                    camera.marker = 0;
+                    camera.preview = 0.0;
+                    change_shot(loaded);
+                }
+                None => vicehook::notify("SCARLETT: Nothing saved in this project yet"),
+            }
+            return;
+        }
+        Item::Play => {
             start_playback(camera);
             return;
         }
-        _ => {
+        Item::Export => {
             match playback::export(&value) {
                 Ok(file) => vicehook::notify(&format!("SCARLETT: Exported to {}", file.display())),
                 Err(reason) => vicehook::notify(&format!("SCARLETT: {reason}")),
@@ -859,13 +1001,95 @@ fn use_editor(camera: &mut CameraState, direction: i32, fresh_right: bool) {
         }
     }
     // Sliders repeat while held, so these are written to disk when the menu closes.
-    let repeating =
-        matches!(camera.selected_setting, editor::ROW_DURATION | editor::ROW_DELAY | editor::ROW_LEG_TIME);
-    if repeating {
+    if matches!(item, Item::Duration | Item::Delay | Item::LegTime | Item::Blur) {
         keep(value);
     } else {
         save(value);
     }
+}
+
+/// Space, digits, letters, minus, period, Backspace, Enter and Escape.
+const TITLE_KEYS: [u32; 42] = {
+    let mut keys = [0; 42];
+    let mut index = 0;
+    while index < 10 {
+        keys[index] = 0x30 + index as u32;
+        index += 1;
+    }
+    while index < 36 {
+        keys[index] = 0x41 + (index - 10) as u32;
+        index += 1;
+    }
+    let rest = [VK_SPACE, VK_OEM_MINUS, VK_OEM_PERIOD, VK_BACK, VK_RETURN, VK_ESCAPE];
+    while index < 42 {
+        keys[index] = rest[index - 36];
+        index += 1;
+    }
+    keys
+};
+
+fn type_title(camera: &mut CameraState) {
+    let mut value = saved();
+    let mut title = value.title_text().to_owned();
+    for key in TITLE_KEYS {
+        // Keep the letters from reaching the game while typing.
+        unsafe { sys::blockGameKey(key as i32) };
+        if !vicehook::key_pressed(key) {
+            continue;
+        }
+        match key {
+            VK_RETURN | VK_ESCAPE => {
+                camera.typing_title = false;
+                camera.editing_value = false;
+                camera.enter_guard = ENTER_GUARD_SECONDS;
+                save(value);
+                return;
+            }
+            VK_BACK => {
+                title.pop();
+            }
+            VK_OEM_MINUS => title.push('-'),
+            VK_OEM_PERIOD => title.push('.'),
+            _ => {
+                let typed = char::from(key as u8);
+                title.push(if vicehook::key_down(VK_SHIFT) { typed } else { typed.to_ascii_lowercase() });
+            }
+        }
+    }
+    value.set_title(&title);
+    keep(value);
+}
+
+/// The keys that work while flying, with or without the menu.
+fn editor_hotkeys(camera: &mut CameraState) {
+    let add = vicehook::key_pressed(VK_M);
+    let back = vicehook::key_pressed(VK_OEM_4);
+    let on = vicehook::key_pressed(VK_OEM_6);
+    if camera.editing_value || camera.playing.is_some() {
+        return;
+    }
+    if add {
+        add_marker(camera);
+    }
+    if back != on {
+        step_marker(camera, if on { 1 } else { -1 });
+    }
+}
+
+/// Markers in the world and the timeline, while the Editor page is open.
+fn draw_editor_guides(camera: &CameraState) {
+    let value = saved();
+    let aspect = raw_mouse::window_aspect();
+    let view = persist::Spot {
+        position: camera.pose.position,
+        orientation: camera.pose.orientation,
+        fov_degrees: camera.fov_degrees,
+    };
+    let places: Vec<_> = value.path.iter().map_while(|point| *point).map(|point| shots::project(view, point.position, aspect)).collect();
+    let route: Vec<_> =
+        playback::route(&value, 80).into_iter().map(|point| shots::project(view, point, aspect)).collect();
+    editor::draw_in_world(&places, &route, camera.marker, aspect);
+    editor::draw_timeline(&playback::point_times(&value), camera.marker, camera.preview);
 }
 
 /// Whether an arrow should step this tick: once when pressed, then repeatedly
@@ -938,10 +1162,10 @@ fn commit_typed_value(camera: &mut CameraState) -> bool {
 }
 
 /// How many settings a menu page has.
-fn page_rows(page: usize) -> usize {
+fn page_rows(page: usize, section: usize) -> usize {
     match page {
+        PAGE_PATH => editor::items(section).len(),
         PAGE_CAMERA | PAGE_TOOLS => 5,
-        PAGE_PATH => editor::ROWS,
         PAGE_VISUALS => visuals::row_count(),
         _ => world::WEATHER_ROWS + world::TIME_ROWS + world::CROWD_ROWS,
     }
@@ -953,6 +1177,10 @@ fn first_visible(selected: usize, count: usize, visible: usize) -> usize {
 }
 
 fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
+    if camera.typing_title {
+        type_title(camera);
+        return;
+    }
     if camera.editing_value {
         // Navigation keys are ignored in text-entry mode; consume their press
         // edges so they cannot move selection after the editor closes.
@@ -1013,7 +1241,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
     if reset && camera.menu_page == PAGE_CAMERA {
         reset_selected_setting(camera);
     }
-    if reset && camera.menu_page == PAGE_PATH && camera.selected_setting == editor::ROW_LEG_TIME {
+    if reset && camera.menu_page == PAGE_PATH && editor_item(camera) == editor::Item::LegTime {
         let mut value = saved();
         if let Some(marker) = value.markers.get_mut(camera.marker) {
             marker.leg.seconds = 0.0;
@@ -1031,7 +1259,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         return;
     }
 
-    let rows = page_rows(camera.menu_page);
+    let rows = page_rows(camera.menu_page, camera.section);
     if vicehook::key_pressed(VK_UP) {
         camera.selected_setting = next_setting(camera.selected_setting, true, rows);
     }
@@ -1054,7 +1282,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
             camera.selected_setting == 0 || camera.selected_setting >= world::WEATHER_ROWS + world::TIME_ROWS
         }
         PAGE_VISUALS => visuals::is_list(camera.selected_setting),
-        PAGE_PATH => editor::is_list(camera.selected_setting),
+        PAGE_PATH => editor_item(camera).is_list(),
         _ => false,
     };
     if is_list {
@@ -1164,7 +1392,8 @@ fn draw_settings_menu(camera: &CameraState) {
             action("Teleport Here", "Press →"),
         ]
     };
-    let path_rows = || {
+    let path_rows = || -> Vec<menu_ui::Row> {
+        use editor::Item;
         let value = saved();
         let count = playback::point_count(&value);
         let chosen = camera.marker.min(count.saturating_sub(1));
@@ -1175,47 +1404,71 @@ fn draw_settings_menu(camera: &CameraState) {
         let press = || "Press →".to_owned();
         let on_off = |on: bool| if on { "On" } else { "Off" }.to_owned();
         let with_marker = |text: String| if count == 0 { "No Markers".to_owned() } else { text };
-        let ready = if count < 2 { "Needs 2 Markers".to_owned() } else { press() };
-        // Time, blend and speed lead to the next marker, so the last has none.
+        let ready = || if count < 2 { "Needs 2 Markers".to_owned() } else { press() };
+        // Time, blend, speed, shake and looks apply from a marker to the next,
+        // so the last has none.
         let onward = |text: String| {
             if count > 0 && chosen + 1 == count { "Last Marker".to_owned() } else { with_marker(text) }
         };
-        let leg = if marker.leg.seconds > 0.0 { format!("{:.1} s", marker.leg.seconds) } else { "Auto".to_owned() };
-        // In the order of the rows in `editor`.
-        [
-            action("Marker", with_marker(format!("{} / {count}", chosen + 1))),
-            action("Add Marker", format!("{count} / {} →", persist::PATH_POINTS)),
-            action("Update Marker", with_marker(press())),
-            action("Delete Marker", with_marker(press())),
-            slider("Time to Next", onward(leg), slider_ratio(marker.leg.seconds, 0.0, 30.0)),
-            action("Blend", onward(editor::blend_name(marker.leg.blend).to_owned())),
-            action("Game Speed", onward(format!("{:.0}%", persist::SPEEDS[marker.speed] * 100.0))),
-            action("Look at Character", with_marker(on_off(marker.look_at))),
-            slider(
+        let row = |item: &Item| match item {
+            Item::Section => action("Section", format!("‹ {} ›", editor::SECTIONS[camera.section].0)),
+            Item::Add => action("Add Marker (M)", format!("{count} / {} →", persist::PATH_POINTS)),
+            Item::Marker => action("Marker", with_marker(format!("{} / {count}", chosen + 1))),
+            Item::Timeline => slider(
                 "Timeline",
                 format!("{:.1} / {total:.1} s", camera.preview.min(total)),
                 slider_ratio(camera.preview, 0.0, total.max(0.1)),
             ),
-            action("Play Path (P)", ready.clone()),
-            slider(
+            Item::Play => action("Play Shot (P)", ready()),
+            Item::Undo => action("Undo", press()),
+            Item::Update => action("Update Marker", with_marker(press())),
+            Item::Delete => action("Delete Marker", with_marker(press())),
+            Item::LegTime => {
+                let time = if marker.leg.seconds > 0.0 {
+                    format!("{:.1} s", marker.leg.seconds)
+                } else {
+                    "Auto".to_owned()
+                };
+                slider("Time to Next", onward(time), slider_ratio(marker.leg.seconds, 0.0, 30.0))
+            }
+            Item::Blend => action("Transition", onward(editor::blend_name(marker.leg.blend).to_owned())),
+            Item::Speed => action("Game Speed", onward(format!("{:.0}%", persist::SPEEDS[marker.speed] * 100.0))),
+            Item::LookAt => action("Look at Character", with_marker(on_off(marker.look_at))),
+            Item::Shake => action("Camera Shake", onward(persist::SHAKES[marker.shake].0.to_owned())),
+            Item::Filter => action("Filter", onward(visuals::wash_name(marker.wash).to_owned())),
+            Item::Blur => slider("Edge Blur", onward(marker.blur.to_string()), marker.blur as f32 / 10.0),
+            Item::Shot => action("Quick Shot", format!("‹ {} ›", shots::NAMES[camera.shot])),
+            Item::CreateShot => action("Create Shot", press()),
+            Item::Duration => slider(
                 "Auto Duration",
                 format!("{:.0} s", value.path_duration),
                 slider_ratio(value.path_duration, persist::DURATION_LIMITS.0, 60.0),
             ),
-            slider(
+            Item::Delay => slider(
                 "Start Delay",
                 format!("{:.0} s", value.path_delay),
                 slider_ratio(value.path_delay, persist::DELAY_LIMITS.0, persist::DELAY_LIMITS.1),
             ),
-            action("Smooth Start & Stop", on_off(value.path_smooth)),
-            action("Fade In & Out", on_off(value.fade)),
-            action(
+            Item::Ease => action("Smooth Start & Stop", on_off(value.path_smooth)),
+            Item::Fade => action("Fade In & Out", on_off(value.fade)),
+            Item::Title => {
+                let title = value.title_text();
+                action("Title Text", if title.is_empty() { press() } else { title.to_owned() })
+            }
+            Item::Video => action(
                 "Video",
                 value.video.checked_sub(1).map_or("Off", |index| recorder::FORMATS[index].name).to_owned(),
             ),
-            action("Clear All Markers", with_marker(press())),
-            action("Export to CSV", ready),
-        ]
+            Item::Slot => {
+                let state = if persist::has_project(camera.slot) { "Saved" } else { "Empty" };
+                action("Project Slot", format!("{} · {state}", camera.slot + 1))
+            }
+            Item::SaveProject => action("Save Project", press()),
+            Item::LoadProject => action("Load Project", press()),
+            Item::Clear => action("Clear All Markers", with_marker(press())),
+            Item::Export => action("Export to CSV", ready()),
+        };
+        editor::items(camera.section).iter().map(row).collect()
     };
     let shown = |(label, value, ratio)| menu_ui::Row { label, value, ratio, custom: false, slider: true };
     let visual_row = |(label, value, ratio): visuals::Shown| menu_ui::Row {
@@ -1228,7 +1481,7 @@ fn draw_settings_menu(camera: &CameraState) {
     let mut rows: Vec<menu_ui::Row> = match camera.menu_page {
         PAGE_CAMERA => camera_rows().into(),
         PAGE_TOOLS => tool_rows().into(),
-        PAGE_PATH => path_rows().into(),
+        PAGE_PATH => path_rows(),
         PAGE_VISUALS => visuals::rows().into_iter().map(visual_row).collect(),
         _ => world::weather_rows()
             .into_iter()
@@ -1247,14 +1500,20 @@ fn draw_settings_menu(camera: &CameraState) {
         selected -= first;
         rows = rows.into_iter().skip(first).take(VISIBLE_ROWS).collect();
     }
+    let title = saved();
     let menu = menu_ui::Menu {
         rows,
         page: camera.menu_page,
         selected,
         position,
-        typing: camera
-            .editing_value
-            .then(|| core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or("")),
+        typing: if camera.typing_title {
+            Some(title.title_text())
+        } else {
+            camera
+                .editing_value
+                .then(|| core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or(""))
+        },
+        help: (camera.menu_page == PAGE_PATH).then(|| editor_item(camera).help()),
     };
     menu_ui::draw(&menu, raw_mouse::window_aspect(), camera.menu_fade);
 }
@@ -1459,7 +1718,8 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
 
     // While typing, Enter belongs to the value editor.
     camera.enter_guard = (camera.enter_guard - delta_seconds).max(0.0);
-    let play_key = vicehook::key_pressed(VK_P) && !camera.editing_value;
+    // Not read while typing, so a "p" reaches the title.
+    let play_key = !camera.editing_value && vicehook::key_pressed(VK_P);
     if camera.playing.is_some() {
         // Either key stops the path where it is.
         if enter || play_key {
@@ -1472,6 +1732,7 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         discard_menu_presses();
         // Saved on closing too, in case the game exits while freecam is on.
         if !camera.menu_open {
+            (camera.typing_title, camera.editing_value) = (false, false);
             save_settings(camera);
         }
     }
@@ -1482,14 +1743,18 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     // Under the menu, so the menu stays readable.
     // The guide grid stays off the screen while a path plays or a photo is taken.
     let guides_off = camera.playing.is_some() || photo::busy();
+    let editing = camera.menu_open && camera.menu_page == PAGE_PATH && camera.playing.is_none();
+    if camera.playing.is_some() || (editing && editor_item(camera) == editor::Item::Timeline) {
+        visuals::draw_marker_look(camera.wash, camera.blur);
+    }
     visuals::draw(raw_mouse::window_aspect(), guides_off);
     if camera.playing.is_none() {
-        camera.fade = 0.0;
-        if camera.menu_open && camera.menu_page == PAGE_PATH {
-            let value = saved();
-            editor::draw_timeline(&playback::point_times(&value), camera.marker, camera.preview);
-        }
+        (camera.fade, camera.title_opacity) = (0.0, 0.0);
     }
+    if editing && !photo::busy() {
+        draw_editor_guides(camera);
+    }
+    editor::draw_title(saved().title_text(), camera.title_opacity);
     editor::draw_fade(camera.fade);
     // Drawn while open and while fading out. The camera stays under control.
     if camera.menu_fade > 0.0 {
@@ -1502,10 +1767,13 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         ENTITY::SET_ENTITY_VISIBLE(camera.player, false);
     }
 
+    editor_hotkeys(camera);
+
     // Taken every tick so movement made during playback isn't applied after it.
     let mouse = raw_mouse::take();
     match camera.playing {
         Some(elapsed) => play(camera, elapsed, delta_seconds),
+        None if camera.typing_title => {}
         None => fly(camera, mouse, delta_seconds),
     }
     update_recording(camera);
