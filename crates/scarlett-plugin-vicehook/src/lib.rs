@@ -10,6 +10,7 @@ mod shots;
 mod photo;
 mod playback;
 mod raw_mouse;
+mod scene;
 mod recorder;
 mod tools;
 mod visuals;
@@ -103,7 +104,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 43";
+const BUILD: &str = "build 44";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -154,6 +155,7 @@ const MAX_FOV_DEGREES: f32 = 115.0;
 // Menu pages, in the order of `menu_ui::PAGES`.
 const PAGE_CAMERA: usize = 0;
 const PAGE_TOOLS: usize = 1;
+const PAGE_SCENE: usize = 5;
 const PAGE_PATH: usize = 2;
 const PAGE_VISUALS: usize = 3;
 const PAGE_WORLD: usize = 4;
@@ -1267,6 +1269,7 @@ fn page_rows(page: usize, section: usize) -> usize {
     match page {
         PAGE_PATH => editor::items(section).len(),
         PAGE_CAMERA => 5,
+        PAGE_SCENE => scene::ROWS,
         PAGE_TOOLS => 7,
         PAGE_VISUALS => visuals::row_count(),
         _ => world::WEATHER_ROWS + world::TIME_ROWS + world::CROWD_ROWS,
@@ -1384,6 +1387,7 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
             camera.selected_setting == 0 || camera.selected_setting >= world::WEATHER_ROWS + world::TIME_ROWS
         }
         PAGE_VISUALS => visuals::is_list(camera.selected_setting),
+        PAGE_SCENE => true,
         PAGE_PATH => editor_item(camera).is_list(),
         _ => false,
     };
@@ -1399,6 +1403,14 @@ fn update_settings_menu(camera: &mut CameraState, delta_seconds: f32) {
         match camera.menu_page {
             PAGE_CAMERA => adjust_selected_setting(camera, direction),
             PAGE_TOOLS => use_tool(camera, direction as i32, fresh_right),
+            PAGE_SCENE => scene::adjust(
+                camera.selected_setting,
+                direction as i32,
+                fresh_right,
+                camera.player,
+                game_vector(camera.pose.position),
+                camera.pose.orientation.yaw,
+            ),
             PAGE_PATH => use_editor(camera, direction as i32, fresh_right),
             PAGE_VISUALS => {
                 if visuals::adjust(camera.selected_setting, direction as i32, fresh_right) {
@@ -1589,6 +1601,10 @@ fn draw_settings_menu(camera: &CameraState) {
     let mut rows: Vec<menu_ui::Row> = match camera.menu_page {
         PAGE_CAMERA => camera_rows().into(),
         PAGE_TOOLS => tool_rows().into(),
+        PAGE_SCENE => scene::rows()
+            .into_iter()
+            .map(|(label, value)| menu_ui::Row { label, value, ratio: 0.0, custom: false, slider: false })
+            .collect(),
         PAGE_PATH => path_rows(),
         PAGE_VISUALS => visuals::rows().into_iter().map(visual_row).collect(),
         _ => world::weather_rows()
@@ -1621,7 +1637,11 @@ fn draw_settings_menu(camera: &CameraState) {
                 .editing_value
                 .then(|| core::str::from_utf8(&camera.edit_buffer[..camera.edit_len]).unwrap_or(""))
         },
-        help: (camera.menu_page == PAGE_PATH).then(|| editor_item(camera).help()),
+        help: match camera.menu_page {
+            PAGE_PATH => Some(editor_item(camera).help()),
+            PAGE_SCENE => Some(scene::help(camera.selected_setting)),
+            _ => None,
+        },
     };
     menu_ui::draw(&menu, raw_mouse::window_aspect(), camera.menu_fade);
 }
@@ -1927,6 +1947,7 @@ fn run_camera_loop() {
         update_release(delta_seconds);
         report_recording();
         world::tick();
+        scene::tick();
         update_freecam(&mut lock_state(), delta_seconds);
         vicehook::wait(0);
     }

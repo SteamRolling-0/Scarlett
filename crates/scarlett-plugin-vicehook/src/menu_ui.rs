@@ -20,7 +20,7 @@ const ROW_HEIGHT: f32 = 0.088;
 const ROW_GAP: f32 = 0.012;
 const ACTION_HEIGHT: f32 = 0.056;
 const HINT_ROW: f32 = 0.036;
-pub const PAGES: [&str; 5] = ["Camera", "Tools", "Editor", "Photo", "World"];
+pub const PAGES: [&str; 6] = ["Camera", "Tools", "Editor", "Photo", "World", "Scene"];
 /// Pages where Backspace resets a setting.
 const CAMERA_PAGE: usize = 0;
 const VISUALS_PAGE: usize = 3;
@@ -176,9 +176,9 @@ pub fn layout(menu: &Menu, aspect: f32) -> Vec<Shape> {
         let centre = left + slot * (page as f32 + 0.5);
         let active = page == menu.page;
         if active {
-            canvas.fill(centre - slot / 2.0 + 0.004, y + 0.061, slot - 0.008, 0.028, 0xFF2B1C2E, 0.015);
+            canvas.fill(centre - slot / 2.0 + 0.002, y + 0.061, slot - 0.004, 0.028, 0xFF2B1C2E, 0.015);
         }
-        canvas.text(name, centre, y + 0.067, 0.015, if active { TEXT } else { MUTED }, Align::Centre, Weight::Semibold);
+        canvas.text(name, centre, y + 0.068, 0.0132, if active { TEXT } else { MUTED }, Align::Centre, Weight::Semibold);
     }
 
     let pill = 0.124;

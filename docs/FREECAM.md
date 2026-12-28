@@ -98,6 +98,10 @@ On the **Editor** page, fly to a view and run **Add Marker** (Right), up to 20 t
 
 **H** shows the list of controls on screen. **F** freezes or unfreezes the world (the **Tools** page also offers slow speeds), **K** takes a photo, **-** and **=** change camera speed, and holding **Alt** moves and looks at a quarter of the speed. **Return to Character** on the Tools page brings the camera back.
 
+## Scene
+
+The **Scene** page covers part of GTA V's Director Mode. **Place Actor** and **Place Vehicle** put one on the ground about 6 m ahead of the camera; **Actor Action** poses the last actor, and **My Character** poses your own. **Invincible**, **No Police** and **Gravity** are rules that stay until switched off. **Remove All** deletes what was placed; it only knows what was placed since the mod loaded. Playing as another character is not included.
+
 ## Editor
 
 The **Editor** page works like the camera side of GTA V's Rockstar Editor. It films the live game: it cannot record gameplay and replay it, add music, or join recorded clips.
