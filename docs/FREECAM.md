@@ -102,7 +102,9 @@ On the **Editor** page, fly to a view and run **Add Marker** (Right), up to 20 t
 
 Press **Num \*** to record, play, and press it again to stop (60 s at most). It works with freecam off. Then turn freecam on and open **Editor**, section **Replay**: **Moment** winds back and forth and **Play Recording** runs it while you fly. With **Play With Shot** on, **P** plays your camera markers and the recording together from the moment shown, and the marker speeds slow both.
 
-The game has no replay for mods, so Scarlett records positions and moves things back through them. It covers up to 20 characters and 24 vehicles within 100 m. Poses, jumping, fighting, gunfire, damage and effects are not reproduced, and something that has despawned or changed since stays as it is now. **Exit Replay** puts everything where the recording ended. The recording is lost when the game closes.
+The game has no replay for mods, so Scarlett records positions and moves things back through them. It covers up to 20 characters and 24 vehicles within 100 m. Poses, jumping, fighting, gunfire, damage and effects are not reproduced, and something that has despawned or changed since stays as it is now. **Test branch:** your own character's full body pose is recorded and replayed too, by hooking the game's pose code (build 1.0.2.1 only, nothing is touched until the first recording). This can crash the game, so save first. Lines starting `SCARLETT POSE` in ViceHook.log say what happened.
+
+**Exit Replay** puts everything where the recording ended. The recording is lost when the game closes.
 
 ## Scene
 

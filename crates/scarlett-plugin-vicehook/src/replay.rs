@@ -11,6 +11,8 @@ use std::sync::{Mutex, MutexGuard};
 use vicehook::natives::{ENTITY, PED, TASK, VEHICLE};
 use vicehook::{sys, Entity, Vector3};
 
+use crate::pose;
+
 /// Seconds between recorded moments, and the longest recording.
 const INTERVAL: f32 = 0.1;
 const LONGEST_SECONDS: f32 = 60.0;
@@ -74,6 +76,8 @@ struct Replay {
     stale: bool,
     /// A full turn: 360 or two pi, worked out from the recording.
     turn: f32,
+    /// The character whose full pose was recorded.
+    posed: Option<Entity>,
 }
 
 static REPLAY: Mutex<Replay> = Mutex::new(Replay {
@@ -89,6 +93,7 @@ static REPLAY: Mutex<Replay> = Mutex::new(Replay {
     with_shot: true,
     stale: false,
     turn: 360.0,
+    posed: None,
 });
 
 fn replay() -> MutexGuard<'static, Replay> {
@@ -197,10 +202,15 @@ fn discard(replay: &mut Replay) {
     replay.moments = 0;
     replay.at = 0.0;
     replay.recording = false;
+    replay.posed = None;
+    pose::release();
 }
 
 fn stop_recording(replay: &mut Replay) {
     replay.recording = false;
+    if replay.posed.is_some() {
+        pose::stop_recording();
+    }
     // Degrees go well past a full turn in radians.
     let largest = replay
         .tracks
@@ -221,6 +231,13 @@ fn start_recording(replay: &mut Replay, player: Entity, freecam: bool) {
     replay.since_scan = 0.0;
     scan(replay, player);
     take_moment(replay);
+    replay.posed = match pose::start(player) {
+        Ok(()) => Some(player),
+        Err(reason) => {
+            vicehook::notify(&format!("SCARLETT: No body animation: {reason}"));
+            None
+        }
+    };
     vicehook::notify("SCARLETT: Recording. Press Num * to stop");
 }
 
@@ -273,6 +290,9 @@ fn hold(replay: &mut Replay, held: bool) {
     }
     replay.active = held;
     replay.stale = held;
+    if !held {
+        pose::release();
+    }
 }
 
 /// Puts everything as it was at `replay.at`. `rate` is how many recorded
@@ -280,6 +300,10 @@ fn hold(replay: &mut Replay, held: bool) {
 fn apply(replay: &mut Replay, rate: f32, delta_seconds: f32) {
     let (at, turn) = (replay.at, replay.turn);
     let still = rate <= 0.0;
+    let posed = replay.posed.filter(|&ped| exists(ped) && pose::recorded());
+    if let Some(ped) = posed {
+        pose::play(at, ped, delta_seconds);
+    }
     for track in &mut replay.tracks {
         let entity = track.entity;
         let Some((sample, velocity)) = pose(track.first, &track.samples, at, turn) else {
@@ -296,7 +320,7 @@ fn apply(replay: &mut Replay, rate: f32, delta_seconds: f32) {
             continue;
         }
         let speed = velocity[0].hypot(velocity[1]);
-        if !track.is_ped || still || speed < STANDING {
+        if !track.is_ped || still || speed < STANDING || Some(entity) == posed {
             // A character's own animation carries on when not frozen.
             ENTITY::FREEZE_ENTITY_POSITION(entity, still);
             place(entity, &sample);
@@ -403,6 +427,9 @@ pub fn tick(delta_seconds: f32, player: Entity) {
     let mut replay = replay();
     if replay.recording {
         replay.since_scan += delta_seconds;
+        if let Some(ped) = replay.posed.filter(|&ped| exists(ped)) {
+            pose::record(delta_seconds, ped);
+        }
         if replay.since_scan >= SCAN_SECONDS && exists(player) {
             replay.since_scan = 0.0;
             scan(&mut replay, player);
