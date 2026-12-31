@@ -3,7 +3,7 @@
 use std::ffi::CString;
 use vicehook::sys;
 
-const LINES: [(&str, &str); 14] = [
+const LINES: [(&str, &str); 15] = [
     ("W A S D", "Move"),
     ("Space / Ctrl", "Up / Down"),
     ("Mouse, Arrows", "Look"),
