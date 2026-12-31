@@ -15,6 +15,7 @@ const LINES: [(&str, &str); 14] = [
     ("K", "Take photo"),
     ("M, [ ]", "Add, step markers"),
     ("P", "Play or stop shot"),
+    ("Num *", "Record replay"),
     ("Num Enter", "Menu"),
     ("Num Del", "Leave freecam"),
     ("H", "Close this list"),

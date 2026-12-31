@@ -5,6 +5,7 @@ use vicehook::sys;
 
 use crate::persist::{self, Marker};
 use scarlett_camera::path::Blend;
+use crate::replay::{self, Control};
 
 /// One setting on the page.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -37,16 +38,30 @@ pub enum Item {
     LoadProject,
     Clear,
     Export,
+    Replay(replay::Control),
 }
 
 /// The page is split into short sections, switched with its first row.
-pub const SECTIONS: [(&str, &[Item]); 4] = {
+pub const SECTIONS: [(&str, &[Item]); 5] = {
+    use replay::Control;
     use Item::*;
     [
         ("Timeline", &[Section, Add, Marker, Timeline, Play, Undo]),
         ("Marker", &[Section, Marker, Update, Delete, LegTime, Blend, Speed, LookAt, Shake, Filter, Blur]),
         ("Shot & Style", &[Section, Shot, CreateShot, Duration, Delay, Ease, Fade, Title, Video]),
         ("Project", &[Section, Slot, SaveProject, LoadProject, Clear, Export]),
+        (
+            "Replay",
+            &[
+                Section,
+                Replay(Control::Record),
+                Replay(Control::Moment),
+                Replay(Control::Play),
+                Replay(Control::WithShot),
+                Replay(Control::Exit),
+                Replay(Control::Discard),
+            ],
+        ),
     ]
 };
 
@@ -59,6 +74,12 @@ impl Item {
     pub fn help(self) -> &'static str {
         match self {
             Item::Section => "← → switches between the editor's sections",
+            Item::Replay(Control::Record) => "Records what is around you (key: Num *)",
+            Item::Replay(Control::Moment) => "Winds the recorded moment back and forth",
+            Item::Replay(Control::Play) => "Plays the recording while you fly",
+            Item::Replay(Control::WithShot) => "P plays your shot and the recording together",
+            Item::Replay(Control::Exit) => "Hands the world back to the game",
+            Item::Replay(Control::Discard) => "Throws the recording away",
             Item::Add => "Saves this view as a marker (key: M)",
             Item::Marker => "Jumps between markers (keys: [ and ])",
             Item::Timeline => "Scrubs through your shot",
@@ -177,6 +198,12 @@ pub fn draw_title(title: &str, opacity: f32) {
     }
     text(title, 0.502, 0.762, 0.06, alpha * 3 / 4);
     text(title, 0.5, 0.76, 0.06, 0xFFFF_FF00 | alpha);
+}
+
+/// Shows that a replay is being recorded.
+pub fn draw_recording(seconds: f32) {
+    fill(0.45, 0.035, 0.1, 0.04, 0x0F13_1BD0);
+    text(&format!("● REC {seconds:.0} s"), 0.5, 0.043, 0.022, 0xFF5A_48FF);
 }
 
 /// Numbered markers and the route between them, drawn where they are in the

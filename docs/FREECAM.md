@@ -98,6 +98,12 @@ On the **Editor** page, fly to a view and run **Add Marker** (Right), up to 20 t
 
 **H** shows the list of controls on screen. **F** freezes or unfreezes the world (the **Tools** page also offers slow speeds), **K** takes a photo, **-** and **=** change camera speed, and holding **Alt** moves and looks at a quarter of the speed. **Return to Character** on the Tools page brings the camera back.
 
+## Replay (experimental)
+
+Press **Num \*** to record, play, and press it again to stop (60 s at most). It works with freecam off. Then turn freecam on and open **Editor**, section **Replay**: **Moment** winds back and forth and **Play Recording** runs it while you fly. With **Play With Shot** on, **P** plays your camera markers and the recording together from the moment shown, and the marker speeds slow both.
+
+The game has no replay for mods, so Scarlett records positions and moves things back through them. It covers up to 20 characters and 24 vehicles within 100 m. Poses, jumping, fighting, gunfire, damage and effects are not reproduced, and something that has despawned or changed since stays as it is now. **Exit Replay** puts everything where the recording ended. The recording is lost when the game closes.
+
 ## Scene
 
 The **Scene** page covers part of GTA V's Director Mode. **Place Actor** and **Place Vehicle** put one on the ground about 6 m ahead of the camera; **Actor Action** poses the last actor, and **My Character** poses your own. **Invincible**, **No Police** and **Gravity** are rules that stay until switched off. **Remove All** deletes what was placed; it only knows what was placed since the mod loaded. Playing as another character is not included.

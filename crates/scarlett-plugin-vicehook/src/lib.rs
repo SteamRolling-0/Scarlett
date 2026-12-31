@@ -10,6 +10,7 @@ mod shots;
 mod photo;
 mod playback;
 mod raw_mouse;
+mod replay;
 mod scene;
 mod recorder;
 mod tools;
@@ -58,6 +59,8 @@ const VK_W: u32 = 0x57;
 const VK_Z: u32 = 0x5A;
 const VK_T: u32 = 0x54;
 const VK_TAB: u32 = 0x09;
+/// Keypad *, which starts and stops a replay recording.
+const VK_MULTIPLY: u32 = 0x6A;
 const VK_BACK: u32 = 0x08;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_OEM_PERIOD: u32 = 0xBE;
@@ -104,7 +107,7 @@ const LOOK_SPEED_DEGREES: f32 = 12.0;
 const LOOK_DEGREES_PER_INPUT_UNIT: f32 = 2.0;
 const MAX_LOOK_INPUT: f32 = 10.0;
 // Shown in-game, so it is clear which build is loaded.
-const BUILD: &str = "build 45";
+const BUILD: &str = "build 46";
 // Rotation per mouse count. Lower is less sensitive.
 const MOUSE_RADIANS_PER_COUNT: f32 = 0.0024;
 // Smoothing time constants in seconds: larger glides more, zero is instant.
@@ -411,6 +414,7 @@ fn cleanup(state: &mut Option<CameraState>) {
         return;
     };
     restore_speed(&mut camera);
+    replay::close();
     stop_preload(&mut camera);
     visuals::restore_vehicle();
     photo::cancel();
@@ -827,6 +831,8 @@ fn start_playback(camera: &mut CameraState) {
     camera.menu_open = false;
     camera.editing_value = false;
     camera.playing = Some(0.0);
+    camera.preview = 0.0;
+    replay::begin_shot();
     camera.game_speed = 1.0;
     camera.recording_started = false;
     camera.record_from = None;
@@ -868,7 +874,10 @@ fn play(camera: &mut CameraState, elapsed: f32, delta_seconds: f32) {
     camera.fade = moment.fade;
     camera.title_opacity = moment.title;
     let total = playback::seconds(&value);
-    camera.preview = (elapsed - value.path_delay).clamp(0.0, total);
+    let into = (elapsed - value.path_delay).clamp(0.0, total);
+    // The recording slows with the marker's speed, as the game does.
+    replay::advance((into - camera.preview).clamp(0.0, 0.5) * moment.speed);
+    camera.preview = into;
     let holding_tail = matches!(phase, recorder::Phase::Capturing(_))
         && elapsed < value.path_delay + total + RECORD_TAIL_SECONDS;
     camera.playing = (!moment.finished || holding_tail).then_some(elapsed);
@@ -974,6 +983,10 @@ fn use_editor(camera: &mut CameraState, direction: i32, fresh_right: bool) {
     match item {
         Item::Section => {
             camera.section = stepped(camera.section, editor::SECTIONS.len());
+            return;
+        }
+        Item::Replay(control) => {
+            replay::adjust(control, direction, fresh_right, camera.player);
             return;
         }
         Item::Marker => {
@@ -1588,6 +1601,21 @@ fn draw_settings_menu(camera: &CameraState) {
             Item::LoadProject => action("Load Project", press()),
             Item::Clear => action("Clear All Markers", with_marker(press())),
             Item::Export => action("Export to CSV", ready()),
+            &Item::Replay(control) => {
+                use replay::Control;
+                let label = match control {
+                    Control::Record => "Record (Num *)",
+                    Control::Moment => "Moment",
+                    Control::Play => "Play Recording",
+                    Control::WithShot => "Play With Shot",
+                    Control::Exit => "Exit Replay",
+                    Control::Discard => "Discard Recording",
+                };
+                match replay::value(control) {
+                    (text, Some(ratio)) => slider(label, text, ratio),
+                    (text, None) => action(label, text),
+                }
+            }
         };
         editor::items(camera.section).iter().map(row).collect()
     };
@@ -1911,6 +1939,9 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
         None => fly(camera, mouse, delta_seconds),
     }
     update_recording(camera);
+    if camera.playing.is_none() {
+        replay::end_shot();
+    }
     update_speed(camera);
     update_photo(camera);
 
@@ -1934,6 +1965,21 @@ fn update_freecam(state: &mut Option<CameraState>, delta_seconds: f32) {
     STREAMING::SET_FOCUS_POS_AND_VEL(position, game_vector(velocity));
 }
 
+/// Replay records with freecam off as well as on.
+fn update_replay(delta_seconds: f32) {
+    let player = PLAYER::PLAYER_PED_ID();
+    // While typing, keys belong to the text.
+    let state = *lock_state();
+    let typing = state.is_some_and(|camera| camera.editing_value);
+    if vicehook::key_pressed(VK_MULTIPLY) && !typing {
+        replay::toggle_recording(player, state.is_some());
+    }
+    replay::tick(delta_seconds, player);
+    if let Some(seconds) = replay::recorded_seconds() {
+        editor::draw_recording(seconds);
+    }
+}
+
 fn run_camera_loop() {
     vicehook::log("SCARLETT: Rust freecam adapter loaded");
     vicehook::notify(&format!("SCARLETT {BUILD} Ready - press Num Delete for freecam"));
@@ -1951,6 +1997,7 @@ fn run_camera_loop() {
         report_recording();
         world::tick();
         scene::tick();
+        update_replay(delta_seconds);
         update_freecam(&mut lock_state(), delta_seconds);
         vicehook::wait(0);
     }
