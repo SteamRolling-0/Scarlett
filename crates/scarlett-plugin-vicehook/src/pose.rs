@@ -1,4 +1,4 @@
-//! Records and replays the character's full pose, bone by bone.
+//! Records and replays the full poses of the nearest characters, bone by bone.
 //!
 //! Once a frame the game builds each skeleton's pose from its animation: one
 //! function (the pass) works through the skeleton and calls another (the fetch)
@@ -14,6 +14,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
 
+use vicehook::natives::ENTITY;
 use vicehook::{sys, Entity};
 
 #[link(name = "kernel32")]
@@ -32,15 +33,16 @@ const POSE_LOCAL: &core::ffi::CStr = c"41 0F B7 40 02 C5 E1 76 DB 25 FF 7F 00 00
 /// Where in the pass the fetch is called.
 const FETCH_CALL: usize = 0x251;
 
-/// A bone's local pose: turn (x, y, z, w), position, scale, each in 16 bytes.
-const WORDS: usize = 12;
-type Bone = [f32; WORDS];
 const MOST_BONES: usize = 1024;
 const MOST_PARTS: usize = 8;
 const RECORD_SIZE: usize = 0x50;
-/// Seconds between recorded poses, and the longest recording.
+/// Characters whose poses are kept, the player among them.
+pub const SLOTS: usize = 8;
+/// What is kept and written back: a bone's turn and position, never its scale.
+const KEPT: usize = 7;
+type Kept = [f32; KEPT];
+/// Least seconds between recorded poses.
 const INTERVAL: f32 = 1.0 / 30.0;
-const MOST_FRAMES: usize = 60 * 30 + 1;
 
 const OFF: u8 = 0;
 const WATCH: u8 = 1;
@@ -52,69 +54,99 @@ type LocalFn = unsafe extern "C" fn(*mut f32, *const c_void, *const u16, *const 
 static ORIGINAL_PASS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static FETCH: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static MODE: AtomicU8 = AtomicU8::new(OFF);
-/// The skeleton being watched or written.
-static TARGET: AtomicUsize = AtomicUsize::new(0);
-/// For each part of the skeleton: where its bone records start, and how many.
-static PART_BASE: [AtomicUsize; MOST_PARTS] = [const { AtomicUsize::new(0) }; MOST_PARTS];
-static PART_BONES: [AtomicUsize; MOST_PARTS] = [const { AtomicUsize::new(0) }; MOST_PARTS];
-/// The latest pose seen, or the one to write.
-static LIVE: [AtomicU32; MOST_BONES * WORDS] = [const { AtomicU32::new(0) }; MOST_BONES * WORDS];
-static SEEN: [AtomicU8; MOST_BONES] = [const { AtomicU8::new(0) }; MOST_BONES];
-/// Counted for the log.
-static PASSES: AtomicUsize = AtomicUsize::new(0);
-static FETCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// One watched skeleton, shared with the hooks.
+struct Slot {
+    /// The skeleton's address, or 0.
+    target: AtomicUsize,
+    /// The bone records of its body; further parts are clothing and the like.
+    body_base: AtomicUsize,
+    body_bones: AtomicUsize,
+    /// How many bones the last build fetched.
+    fetched: AtomicUsize,
+    /// Which record each fetch of a build was for, in order.
+    records: [AtomicUsize; MOST_BONES],
+    /// The latest pose seen, or the one to write.
+    live: [AtomicU32; MOST_BONES * KEPT],
+    passes: AtomicUsize,
+}
+
+static SLOT: [Slot; SLOTS] = [const {
+    Slot {
+        target: AtomicUsize::new(0),
+        body_base: AtomicUsize::new(0),
+        body_bones: AtomicUsize::new(0),
+        fetched: AtomicUsize::new(0),
+        records: [const { AtomicUsize::new(0) }; MOST_BONES],
+        live: [const { AtomicU32::new(0) }; MOST_BONES * KEPT],
+        passes: AtomicUsize::new(0),
+    }
+}; SLOTS];
 
 thread_local! {
-    /// Set while this thread is building the watched skeleton.
-    static BUILDING: Cell<bool> = const { Cell::new(false) };
+    /// The slot this thread is building, plus one; 0 for none.
+    static BUILDING: Cell<usize> = const { Cell::new(0) };
+    /// How many bones it has fetched so far.
+    static CURSOR: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe extern "C" fn pass_detour(skeleton: *mut c_void, output: *mut c_void, places: *mut c_void) {
     let original = ORIGINAL_PASS.load(Acquire);
-    let ours = MODE.load(Acquire) != OFF && skeleton as usize == TARGET.load(Relaxed);
-    if ours {
-        PASSES.fetch_add(1, Relaxed);
-    }
-    BUILDING.with(|building| building.set(ours));
+    let ours = (MODE.load(Acquire) != OFF)
+        .then(|| SLOT.iter().position(|slot| slot.target.load(Relaxed) == skeleton as usize))
+        .flatten();
+    BUILDING.with(|building| building.set(ours.map_or(0, |index| index + 1)));
+    CURSOR.with(|cursor| cursor.set(0));
     core::mem::transmute::<*mut c_void, PassFn>(original)(skeleton, output, places);
-    BUILDING.with(|building| building.set(false));
+    if let Some(slot) = ours.and_then(|index| SLOT.get(index)) {
+        slot.passes.fetch_add(1, Relaxed);
+        slot.fetched.store(CURSOR.with(Cell::get).min(MOST_BONES), Relaxed);
+    }
+    BUILDING.with(|building| building.set(0));
 }
 
-/// The bone's number across all parts, from the address of its record.
-fn bone_index(record: usize, parts: impl Iterator<Item = (usize, usize)>) -> Option<usize> {
-    let mut before = 0;
-    for (base, bones) in parts {
-        if record >= base && record < base + bones * RECORD_SIZE {
-            return Some(before + (record - base) / RECORD_SIZE).filter(|&index| index < MOST_BONES);
-        }
-        before += bones;
+/// Where a record is in the recorded order: at `expected` unless the game
+/// fetched in another order this time.
+fn place_of(records: &[AtomicUsize], record: usize, expected: usize) -> Option<usize> {
+    let at = |index: usize| records.get(index).is_some_and(|slot| slot.load(Relaxed) == record);
+    if at(expected) {
+        return Some(expected);
     }
-    None
+    (0..records.len()).find(|&index| at(index))
 }
 
 unsafe extern "C" fn fetch_detour(out: *mut f32, output: *const c_void, places: *const u16, record: *const u8) {
     core::mem::transmute::<*mut c_void, LocalFn>(FETCH.load(Acquire))(out, output, places, record);
-    if !BUILDING.with(Cell::get) {
-        return;
-    }
-    let parts = PART_BASE.iter().zip(&PART_BONES).map(|(base, bones)| (base.load(Relaxed), bones.load(Relaxed)));
-    let Some(index) = bone_index(record as usize, parts) else {
+    let Some(slot) = BUILDING.with(Cell::get).checked_sub(1).and_then(|index| SLOT.get(index)) else {
         return;
     };
-    FETCHES.fetch_add(1, Relaxed);
+    let order = CURSOR.with(|cursor| {
+        let order = cursor.get();
+        cursor.set(order + 1);
+        order
+    });
+    if order >= MOST_BONES {
+        return;
+    }
+    let record = record as usize;
     let words = out.cast::<u32>();
-    let slots = &LIVE[index * WORDS..(index + 1) * WORDS];
+    // Turn is words 0 to 3, position 4 to 6.
     match MODE.load(Relaxed) {
         WATCH => {
-            for (at, slot) in slots.iter().enumerate() {
-                slot.store(words.add(at).read_unaligned(), Relaxed);
+            slot.records[order].store(record, Relaxed);
+            for at in 0..KEPT {
+                slot.live[order * KEPT + at].store(words.add(at).read_unaligned(), Relaxed);
             }
-            SEEN[index].store(1, Relaxed);
         }
-        // Only bones the recording has.
-        WRITE if SEEN[index].load(Relaxed) != 0 => {
-            for (at, slot) in slots.iter().enumerate() {
-                words.add(at).write_unaligned(slot.load(Relaxed));
+        WRITE => {
+            let Some(index) = place_of(&slot.records, record, order) else {
+                return;
+            };
+            // Only the body's bones are moved; moving clothing's stretches it.
+            let base = slot.body_base.load(Relaxed);
+            let body = record >= base && record < base + slot.body_bones.load(Relaxed) * RECORD_SIZE;
+            for at in 0..if body { KEPT } else { 4 } {
+                words.add(at).write_unaligned(slot.live[index * KEPT + at].load(Relaxed));
             }
         }
         _ => {}
@@ -127,16 +159,22 @@ struct Found {
     skeleton: usize,
 }
 
+struct Clip {
+    ped: Entity,
+    records: Vec<usize>,
+    /// (seconds into the recording, a pose).
+    frames: Vec<(f32, Vec<Kept>)>,
+}
+
 struct Pose {
     hooks: Option<Result<Found, &'static str>>,
-    frames: Vec<Vec<Bone>>,
-    bones: usize,
-    since_frame: f32,
+    clips: Vec<Clip>,
+    last_frame: f32,
     since_log: f32,
 }
 
 static POSE: Mutex<Pose> =
-    Mutex::new(Pose { hooks: None, frames: Vec::new(), bones: 0, since_frame: 0.0, since_log: 0.0 });
+    Mutex::new(Pose { hooks: None, clips: Vec::new(), last_frame: -1.0, since_log: 0.0 });
 
 fn pose() -> MutexGuard<'static, Pose> {
     POSE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -258,10 +296,16 @@ fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
 #[repr(C, align(16))]
 struct Handle(Entity);
 
-/// Finds `ped`'s skeleton and points the hooks at it. Its bone count.
-fn aim(found: &Found, ped: Entity) -> Option<usize> {
+/// Finds `ped`'s skeleton and points a slot at it. Its number of parts and bones.
+fn aim(found: &Found, ped: Entity, slot: &Slot) -> Option<(usize, usize)> {
     type RefFn = unsafe extern "C" fn(*const Handle) -> *mut c_void;
     type SkeletonFn = unsafe extern "C" fn(*mut c_void) -> *mut u8;
+    // The slot keeps its target while this runs: clearing it first would let a
+    // build on another thread slip through with the game's own animation.
+    if !ENTITY::DOES_ENTITY_EXIST(ped) {
+        slot.target.store(0, Relaxed);
+        return None;
+    }
     let handle = Handle(ped);
     let skeleton = unsafe {
         let entity = core::mem::transmute::<usize, RefFn>(found.entity_ref)(&handle);
@@ -275,116 +319,142 @@ fn aim(found: &Found, ped: Entity) -> Option<usize> {
     }
     let parts = i32::from_le_bytes(read(skeleton + 0x14)?).clamp(0, MOST_PARTS as i32) as usize;
     let mut total = 0;
-    for index in 0..MOST_PARTS {
-        let (mut base, mut bones) = (0, 0);
-        if index < parts {
-            let part = u64::from_le_bytes(read(skeleton + 0x18 + index * 8)?) as usize;
-            bones = usize::from(u16::from_le_bytes(read(part + 0x6C)?));
-            base = u64::from_le_bytes(read(part + 0x28)?) as usize;
+    for index in 0..parts {
+        let part = u64::from_le_bytes(read(skeleton + 0x18 + index * 8)?) as usize;
+        let bones = usize::from(u16::from_le_bytes(read(part + 0x6C)?));
+        if index == 0 {
+            slot.body_base.store(u64::from_le_bytes(read(part + 0x28)?) as usize, Relaxed);
+            slot.body_bones.store(bones, Relaxed);
         }
-        PART_BASE[index].store(base, Relaxed);
-        PART_BONES[index].store(bones, Relaxed);
         total += bones;
     }
-    TARGET.store(skeleton, Relaxed);
-    Some(total.min(MOST_BONES))
+    slot.target.store(skeleton, Relaxed);
+    Some((parts, total))
 }
 
-/// Starts watching `ped`'s pose. Says why if it cannot.
-pub fn start(ped: Entity) -> Result<(), &'static str> {
+/// Starts watching the poses of the first of `peds`. Says why if it cannot.
+pub fn start(peds: &[Entity]) -> Result<(), &'static str> {
     let mut pose = pose();
     MODE.store(OFF, Release);
-    pose.frames.clear();
-    let hooks = pose.hooks.get_or_insert_with(install);
-    let found = hooks.as_ref().map_err(|&reason| reason)?;
-    for seen in &SEEN {
-        seen.store(0, Relaxed);
+    pose.clips.clear();
+    let pose = &mut *pose;
+    let found = pose.hooks.get_or_insert_with(install).as_ref().map_err(|&reason| reason)?;
+    for slot in &SLOT {
+        slot.target.store(0, Relaxed);
+        slot.fetched.store(0, Relaxed);
+        slot.passes.store(0, Relaxed);
     }
-    let bones = aim(found, ped).ok_or("The character's skeleton was not found")?;
-    log(&format!("recording a skeleton of {bones} bones"));
-    pose.bones = bones;
-    pose.since_frame = INTERVAL;
-    PASSES.store(0, Relaxed);
-    FETCHES.store(0, Relaxed);
+    for &ped in peds.iter().take(SLOTS) {
+        let Some((parts, bones)) = aim(found, ped, &SLOT[pose.clips.len()]) else {
+            continue;
+        };
+        log(&format!("watching skeleton {}: {parts} parts, {bones} bones", pose.clips.len()));
+        pose.clips.push(Clip { ped, records: Vec::new(), frames: Vec::new() });
+    }
+    if pose.clips.is_empty() {
+        return Err("The character's skeleton was not found");
+    }
+    pose.last_frame = -1.0;
     MODE.store(WATCH, Release);
     Ok(())
 }
 
-/// Call on every tick of a recording.
-pub fn record(delta_seconds: f32, ped: Entity) {
+/// Call on every tick of a recording, with the seconds into it.
+pub fn record(time: f32) {
     let mut pose = pose();
     if MODE.load(Relaxed) != WATCH {
         return;
     }
-    if let Some(Ok(found)) = &pose.hooks {
-        aim(found, ped);
-    }
-    pose.since_frame += delta_seconds;
-    // Nothing to keep until the game has built the pose once.
-    if FETCHES.load(Relaxed) == 0 {
-        pose.since_frame = pose.since_frame.min(INTERVAL);
+    let pose = &mut *pose;
+    let Some(Ok(found)) = &pose.hooks else {
         return;
+    };
+    let due = time - pose.last_frame >= INTERVAL;
+    if due {
+        pose.last_frame = time;
     }
-    while pose.since_frame >= INTERVAL && pose.frames.len() < MOST_FRAMES {
-        pose.since_frame -= INTERVAL;
-        let frame = (0..pose.bones)
-            .map(|bone| core::array::from_fn(|word| f32::from_bits(LIVE[bone * WORDS + word].load(Relaxed))))
-            .collect();
-        pose.frames.push(frame);
+    for (clip, slot) in pose.clips.iter_mut().zip(&SLOT) {
+        aim(found, clip.ped, slot);
+        let fetched = slot.fetched.load(Relaxed);
+        if !due || fetched == 0 {
+            continue;
+        }
+        if clip.records.is_empty() {
+            clip.records = slot.records[..fetched].iter().map(|record| record.load(Relaxed)).collect();
+        }
+        let mut frame: Vec<Kept> = clip.frames.last().map_or_else(
+            || vec![[0.0; KEPT]; clip.records.len()],
+            |(_, frame)| frame.clone(),
+        );
+        // A bone the game did not fetch this time keeps its last value.
+        for order in 0..fetched {
+            let record = slot.records[order].load(Relaxed);
+            let index = if clip.records.get(order) == Some(&record) {
+                Some(order)
+            } else {
+                clip.records.iter().position(|&known| known == record)
+            };
+            if let Some(index) = index {
+                frame[index] = core::array::from_fn(|at| f32::from_bits(slot.live[order * KEPT + at].load(Relaxed)));
+            }
+        }
+        clip.frames.push((time, frame));
     }
 }
 
 pub fn stop_recording() {
     let pose = pose();
     MODE.store(OFF, Release);
-    let seen = SEEN.iter().filter(|seen| seen.load(Relaxed) != 0).count();
-    log(&format!(
-        "kept {} poses; the game built this skeleton {} times and fetched {} bones; {seen} different bones",
-        pose.frames.len(),
-        PASSES.load(Relaxed),
-        FETCHES.load(Relaxed),
-    ));
+    for (number, (clip, slot)) in pose.clips.iter().zip(&SLOT).enumerate() {
+        log(&format!(
+            "skeleton {number}: {} poses of {} bones; built {} times",
+            clip.frames.len(),
+            clip.records.len(),
+            slot.passes.load(Relaxed),
+        ));
+    }
 }
 
-/// Whether there is a pose to play back.
-pub fn recorded() -> bool {
-    !pose().frames.is_empty()
+/// The characters there is a pose to play back for.
+pub fn posed() -> Vec<Entity> {
+    pose().clips.iter().filter(|clip| !clip.frames.is_empty()).map(|clip| clip.ped).collect()
 }
 
 /// Between two bone poses, `along` from 0 to 1.
-fn mix(a: &Bone, b: &Bone, along: f32) -> Bone {
+fn mix(a: &Kept, b: &Kept, along: f32) -> Kept {
     // A turn and its negative are the same turn; go the short way.
     let dot: f32 = (0..4).map(|i| a[i] * b[i]).sum();
     let side = if dot < 0.0 { -1.0 } else { 1.0 };
-    let mut out: Bone =
+    let mut out: Kept =
         core::array::from_fn(|i| a[i] + (b[i] * if i < 4 { side } else { 1.0 } - a[i]) * along);
     let size = (0..4).map(|i| out[i] * out[i]).sum::<f32>().sqrt();
     if size > 1e-6 {
         out[..4].iter_mut().for_each(|value| *value /= size);
     }
-    // Spare words are kept exactly as they were.
-    (out[7], out[11]) = (a[7], a[11]);
     out
 }
 
-/// Holds `ped` in the pose recorded `seconds` in.
-pub fn play(seconds: f32, ped: Entity, delta_seconds: f32) {
+/// Holds the characters in the poses recorded `seconds` in.
+pub fn play(seconds: f32, delta_seconds: f32) {
     let mut pose = pose();
-    let Some(last) = pose.frames.len().checked_sub(1) else {
-        return;
-    };
+    let pose = &mut *pose;
     let Some(Ok(found)) = &pose.hooks else {
         return;
     };
-    if aim(found, ped).is_none() {
-        return;
-    }
-    let moment = (seconds / INTERVAL).clamp(0.0, last as f32);
-    let index = (moment.floor() as usize).min(last);
-    let along = moment - index as f32;
-    for (bone, (a, b)) in pose.frames[index].iter().zip(&pose.frames[(index + 1).min(last)]).enumerate() {
-        for (word, value) in mix(a, b, along).into_iter().enumerate() {
-            LIVE[bone * WORDS + word].store(value.to_bits(), Relaxed);
+    for (clip, slot) in pose.clips.iter().zip(&SLOT) {
+        if clip.frames.is_empty() || aim(found, clip.ped, slot).is_none() {
+            continue;
+        }
+        let next = clip.frames.partition_point(|frame| frame.0 <= seconds).min(clip.frames.len() - 1);
+        let (from, to) = (&clip.frames[next.saturating_sub(1)], &clip.frames[next]);
+        let along = if to.0 > from.0 { ((seconds - from.0) / (to.0 - from.0)).clamp(0.0, 1.0) } else { 0.0 };
+        for (order, slot_record) in slot.records.iter().enumerate() {
+            slot_record.store(clip.records.get(order).copied().unwrap_or(0), Relaxed);
+        }
+        for (bone, (a, b)) in from.1.iter().zip(&to.1).enumerate() {
+            for (at, value) in mix(a, b, along).into_iter().enumerate() {
+                slot.live[bone * KEPT + at].store(value.to_bits(), Relaxed);
+            }
         }
     }
     MODE.store(WRITE, Release);
@@ -392,7 +462,8 @@ pub fn play(seconds: f32, ped: Entity, delta_seconds: f32) {
     pose.since_log += delta_seconds;
     if pose.since_log >= 2.0 {
         pose.since_log = 0.0;
-        log(&format!("replaying: {} passes, {} bones so far", PASSES.load(Relaxed), FETCHES.load(Relaxed)));
+        let built: usize = SLOT.iter().map(|slot| slot.passes.load(Relaxed)).sum();
+        log(&format!("replaying: {built} skeleton builds so far"));
     }
 }
 
@@ -406,19 +477,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bones_are_numbered_across_parts() {
-        let parts = [(0x1000, 2), (0x8000, 3)];
-        let index = |record| bone_index(record, parts.into_iter());
-        assert_eq!(index(0x1000), Some(0));
-        assert_eq!(index(0x1000 + RECORD_SIZE), Some(1));
-        assert_eq!(index(0x8000 + 2 * RECORD_SIZE), Some(4));
-        assert_eq!(index(0x1000 + 2 * RECORD_SIZE), None);
-        assert_eq!(index(0x10), None);
+    fn a_bone_is_found_even_when_the_order_changes() {
+        let records = [const { AtomicUsize::new(0) }; 3];
+        for (slot, record) in records.iter().zip([10, 20, 30]) {
+            slot.store(record, Relaxed);
+        }
+        assert_eq!(place_of(&records, 20, 1), Some(1));
+        assert_eq!(place_of(&records, 30, 0), Some(2));
+        assert_eq!(place_of(&records, 40, 0), None);
     }
 
     #[test]
     fn poses_mix_the_short_way_round() {
-        let a = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
+        let a = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
         let mut b = a;
         (b[3], b[4]) = (-1.0, 2.0);
         let half = mix(&a, &b, 0.5);
